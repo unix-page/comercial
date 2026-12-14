@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Robô Lançador de Notas — Bluesoft
 // @namespace    https://erp.bluesoft.com.br/
-// @version      0.5.33
+// @version      0.5.39
 // @description  CRF: catálogo dinâmico, compradores ignorados persistentes e cache SEFAZ; preserva fluxo e memórias.
 // @author       Elias + ChatGPT
 // @match        https://erp.bluesoft.com.br/*
@@ -11,7 +11,7 @@
 // @require      https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js
 // @grant        none
 // ==/UserScript==
-// Robo_Lancador/Bluesoft_Robo_Lancador_v0.5.33.user.js
+// Robo_Lancador/Bluesoft_Robo_Lancador_v0.5.39.user.js
 
 (function () {
   'use strict';
@@ -56,7 +56,7 @@
     distanciaInferior: 72,
   };
 
-  const VERSAO = '0.5.33';
+  const VERSAO = '0.5.39';
   const URL_CONSULTA = '/flex/operacao/consultaErrosImportacaoNfe/index.action';
   const URL_RECEBIMENTO = '/flex/comercial/recebimentoMercadorias/prosseguirComRecebimento.action';
   const URL_DIVERGENCIA_FINANCEIRA = '/flex/erp-app/areas/operacao/recebimento/divergencia-financeira/divergencia-financeira.index.jsp';
@@ -815,6 +815,12 @@
     };
   }
 
+  // AutoAbortar OFF é a trava geral de avanço por falha de lançamento.
+  // A preferência de adiamento técnico permanece salva, mas só vale com a trava ligada.
+  function podeAdiarFalhaTecnicaPedidos(ajustes = lerAjustes()) {
+    return ajustes.autoAbortar === true && ajustes.pularFalhasPesquisaPedidos === true;
+  }
+
   function salvarAjustes(parcial = {}) {
     const atuais = lerAjustes();
     localStorage.setItem(CHAVE_AJUSTES, JSON.stringify({ ...atuais, ...parcial }));
@@ -1261,7 +1267,7 @@
       ? lista.filter(tipo => tipo !== 'itens' && tipo !== 'outros') : lista;
   }
 
-  // CRF 0.5.33: impedimento acumulado é diferente de alerta provisório da tela.
+  // CRF 0.5.35: impedimento acumulado é diferente de alerta provisório da tela.
   function crfExecAtual(estado = lerEstado(), nota = notaAtual(estado)) {
     const r = estado.crfExec;
     return r?.v === 1 && r.nfKey === somenteNumeros(nota?.nfKey) && r.indice === estado.indiceAtual && typeof r.id === 'string' && Array.isArray(r.bloqueios) ? r : null;
@@ -1386,6 +1392,10 @@
       .filter(tipo => tipo !== 'sem_pedido' || !estado.tentativas[`${nota.nfKey}:pesquisa_pedidos_incompleta`]);
     if (!tipos.length) return; // aborto técnico/manual sem divergência identificada
     registros[nfKey] = registroAbortoDivergencia(nota, tipos, motivo, finalizadaEm);
+    // Total verificado antes de abrir, restrito à NF/execução atual; não depende de TTL do cache.
+    if (Number.isSafeInteger(crf?.totalFaturados) && crf.totalFaturados > 0) {
+      registros[nfKey].crfTotalFaturados = crf.totalFaturados;
+    }
     if(crf?.bloqueios.length) { registros[nfKey].crfBloqueios=crf.bloqueios; registros[nfKey].crfContagens=crfContagens(nota,crf); }
     if (opcoes.forcarAvancoManual === true && nota.status === 'pausada_para_analise' && pendente?.tipos?.length) {
       registros[nfKey].crfMotivoContagem = normalizarTexto(nota.detalheStatus);
@@ -1476,6 +1486,46 @@
       comprador === '__todos__' || nomesEmComprador(item.comprador).some(nome => normalizarComparacao(nome) === normalizarComparacao(comprador)));
   }
 
+  // CRF 0.5.38: custo pode apresentar o produto principal, enquanto a NF
+  // apresenta a caixa. A relação serve apenas para contagem/atribuição.
+  // Nunca altera vínculo, quantidade, aprovação ou a trava do romaneio.
+  function crfCodigoCustoParaContagem(i,b,dados,reg,r) {
+    const p=String(i.produtoKey||'');
+    if(!codigoCadastroPreValido(p))return null;
+    const linhas=dados.itens;
+    const ps=Array.isArray(reg.produtoCompradores)?reg.produtoCompradores:[];
+    const provas=Array.isArray(r.selecao?.provas)?r.selecao.provas:[];
+    const candidatos=linhas.filter(x=>{
+      const k=String(x.produtoKey||'');
+      if(!codigoCadastroPreValido(k)||x.semCadastro!==false)return false;
+      if(k===p)return true;
+      const rel=ps.filter(y=>String(y.codigo)===k);
+      return (rel.length===1&&String(rel[0].produtoPrincipalKey||'')===p)||
+        provas.some(pr=>String(pr.produtoOrigemPedido)===p&&String(pr.produtoPedido)===k&&String(pr.produtoKey)===k);
+    });
+    if(candidatos.length>1)return null; // produto principal com várias linhas possíveis
+    if(candidatos.length===1){
+      const k=String(candidatos[0].produtoKey);
+      // Nas NFs com várias linhas, só usar equivalência se os demais
+      // produtos também tiverem identidade principal conhecida; caso contrário
+      // não sabemos se existe outra caixa do mesmo principal.
+      if(k!==p&&linhas.length>1&&linhas.some(x=>{
+        if(x.semCadastro!==false)return true;
+        const regp=ps.filter(y=>String(y.codigo)===String(x.produtoKey));
+        return regp.length!==1||!codigoCadastroPreValido(regp[0].produtoPrincipalKey);
+      }))return null;
+      return k;
+    }
+    // Pedido único não consulta catálogo. Em NF de uma única linha, uma única
+    // ocorrência nativa de custo com a mesma descrição comprova 1/1, sem
+    // presumir equivalência comercial ou conversão de embalagem.
+    if(linhas.length===1&&b.itens.length===1&&linhas[0].semCadastro===false&&
+      codigoCadastroPreValido(linhas[0].produtoKey)&&normalizarComparacao(i.descricao)&&
+      normalizarComparacao(i.descricao)===normalizarComparacao(linhas[0].descricao)&&
+      (r.totalFaturados==null||r.totalFaturados===1))return String(linhas[0].produtoKey);
+    return null;
+  }
+
   function crfContagens(nota,r) {
     try {
       const mapa=JSON.parse(localStorage.getItem('bsa:compradores-por-nf:local:v2')||'null');
@@ -1489,9 +1539,9 @@
         if(!b.itens?.length){g.incerto=true;continue;}
         for(const i of b.itens){
           let p=String(i.produtoKey||'');
-          if(!dados.itens.some(x=>String(x.produtoKey)===p)&&b.tipo==='custo_preco'){
-            const candidatos=[...new Set((r.selecao?.provas||[]).filter(pr=>pr.produtoOrigemPedido===p&&pr.produtoPedido===pr.produtoKey).map(pr=>pr.produtoKey))];
-            if(candidatos.length===1)p=candidatos[0];
+          if(b.tipo==='custo_preco'){
+            p=crfCodigoCustoParaContagem(i,b,dados,reg,r);
+            if(!p){g.incerto=true;continue;}
           }
           const linhas=dados.itens.filter(x=>String(x.produtoKey)===p);
           const ps=(reg.produtoCompradores||[]).filter(x=>String(x.codigo)===p);
@@ -1511,7 +1561,7 @@
     return numeroNfDaChaveAcesso(item.chaveAcesso) || String(item.numero || item.nfKey).trim().replace(/^(\d+)\s*[-–—]\s*\d+$/, '$1');
   }
   function crfTotalRelatorio(item) {
-    const salvo = item.crfResumoItens?.total || item.crfContagens?.total;
+    const salvo = item.crfTotalFaturados || item.crfResumoItens?.total || item.crfContagens?.total;
     if (Number.isSafeInteger(salvo) && salvo > 0) return salvo;
     // O cache do comprador é prova da quantidade de linhas, não de saldo/vínculo.
     const totais = [];
@@ -1530,12 +1580,15 @@
     // Apenas motivos inequívocos do próprio fluxo. Não converter contagem de pedidos em itens.
     const motivo = normalizarComparacao(item.crfMotivoContagem || item.motivo || '').replace(/^resultado automatico abortada: /,'');
     const total = crfTotalRelatorio(item);
-    const inteiro = /^(?:a bluesoft chegou em .*nao apresentou nenhum pedido vinculado ou disponivel para tentar vinculo|correcao de pedidos: sem pedido: nenhum pedido foi encontrado pela bluesoft apos a recuperacao|nf sem pedido de bonificacao)/.test(motivo);
+    // CRF 0.5.39: a recuperação confirmou a rejeição do único pedido e o retorno sem vínculo.
+    // A contagem é da NF inteira, não da quantidade de pedidos ou de linhas do erro.
+    const pedidoUnicoRejeitado = /^correcao de pedidos: sem pedido: unico pedido disponivel \(\d+\) ja rejeitado pela bluesoft por itens nao encontrados(?:[.!]|$)/.test(motivo);
+    const inteiro = pedidoUnicoRejeitado || /^(?:a bluesoft chegou em .*nao apresentou nenhum pedido vinculado ou disponivel para tentar vinculo|correcao de pedidos: sem pedido: nenhum pedido foi encontrado pela bluesoft apos a recuperacao|nf sem pedido de bonificacao|sem pedido: nenhum pedido foi encontrado pela bluesoft apos buscar pedidos disponiveis[.!]?$)/.test(motivo);
     const semCompativel = /^sem pedido compativel: \d+\/\d+ pedidos elegiveis consultados sem falhas e sem correspondencia com saldo positivo/.test(motivo);
     const faltantes = motivo.match(/a bluesoft mostrou (\d+) item\(ns\) nao encontrado\(s\) no\(s\) pedido\(s\) selecionado\(s\)/);
     const cadastro = motivo.match(/^sem produtos cadastrados: (\d+)\/(\d+) item\(ns\) faturado\(s\)/);
     const g = item.crfContagens?.grupos || {};
-    const resumo = {total, semPedido:null, semCadastro:null, semCompativel};
+    const resumo = {total, semPedido:null, semCadastro:null, semCompativel, pedidoUnicoRejeitado};
     if (cadastro && +cadastro[1] > 0 && +cadastro[1] <= +cadastro[2] && (!total || total === +cadastro[2])) {
       resumo.total = +cadastro[2]; resumo.semCadastro = +cadastro[1];
     }
@@ -1560,6 +1613,7 @@
           if(tipo==='sem_produtos_cadastrados' && resumo.semCadastro) return [`Produtos sem cadastro (${resumo.semCadastro})`];
           if(tipo==='sem_pedido' || tipo==='sem_pedido_bonificacao') {
             const sufixo=tipo==='sem_pedido_bonificacao'?' de bonificação':'';
+            if(resumo.pedidoUnicoRejeitado && tipo==='sem_pedido') return [resumo.total ? `NF inteira sem pedido (${resumo.total}/${resumo.total})` : 'NF inteira sem pedido (100%; total de itens a conferir)'];
             if(resumo.total && resumo.semPedido===resumo.total && !(c?.grupos?.sem_saldo?.global?.length)) return [`NF inteira sem pedido${sufixo}${resumo.semCompativel?' compatível':''} (${resumo.total}/${resumo.total})`];
             if(g && !g.incerto && c.total) {
               const qtd=g.porComprador[n]?.length||0;
@@ -3302,7 +3356,7 @@
 
     // Proteção central contra chamadas de abortar vindas de caminhos indiretos.
     // Apenas um clique CONSCIENTE em "Abortar atual" pode forçar avanço com AutoAbortar desligado.
-    if (!lerAjustes().autoAbortar && ['abortada', 'nao_confirmada'].includes(status)
+    if (!lerAjustes().autoAbortar && ['abortada', 'nao_confirmada', 'adiada_tecnica'].includes(status)
       && opcoes.forcarAvancoManual !== true) {
       if (status === 'abortada') registrarDivergenciaPorMotivo(motivo);
       pausarPorAutoAbortarDesligado(`Resultado automático ${status}: ${motivo}`);
@@ -3504,7 +3558,8 @@
     }
 
     const resultado = finalizarNotaAtual('abortada', motivo, opcoes);
-    if (paginaAtual() !== 'consulta' && resultado) {
+    if (resultado?.pausado) documentoEncerradoParaRobo = false;
+    if (paginaAtual() !== 'consulta' && resultado && !resultado.pausado) {
       window.setTimeout(() => {
         try {
           window.close();
@@ -3543,7 +3598,7 @@
     }
 
     const resultado = finalizarNotaAtual('ignorada', motivo);
-    if (paginaAtual() !== 'consulta' && resultado) {
+    if (paginaAtual() !== 'consulta' && resultado && !resultado.pausado) {
       window.setTimeout(() => {
         try {
           window.close();
@@ -3778,7 +3833,7 @@
       if (!divergenciaAnterior && cache && !cache.semCadastro.length && cache.codigos.length
         && celula?.dataset.clnItensNfCompleto === '1'
         && celula.dataset.clnItensNfSemCadastro === '0'
-        && Number(celula.dataset.clnItensNfTotal) === cache.total) return true;
+        && Number(celula.dataset.clnItensNfTotal) === cache.total) return cache;
       const pronto = salvarEstado({ ...estado, etapa: ETAPA_PRE_CADASTRO,
         preCadastroEsperaDesde: 0, mensagem: `NF ${nota.nota || nfKey}: conferindo cadastro dos itens na Bluesoft antes de abrir.` });
       const trabalho = { nfKey, indice: pronto.indiceAtual, atualizadoEm: pronto.atualizadoEm,
@@ -3805,7 +3860,7 @@
       abortarAutomaticamente(motivo);
       return false;
     }
-    return true;
+    return resultado;
   }
 
   function abrirNotaAtual() {
@@ -3854,7 +3909,9 @@
     }
 
     // Só depois das proteções existentes de status/identidade/disponibilidade.
-    if (estado.modoExecucao === 'lancar' && !verificarCadastroAntesDeAbrir(estado, nota, linha)) return;
+    const cadastroConfirmado = estado.modoExecucao === 'lancar' ? verificarCadastroAntesDeAbrir(estado, nota, linha) : null;
+    if (estado.modoExecucao === 'lancar' && !cadastroConfirmado) return;
+    const totalFaturados = Number.isSafeInteger(cadastroConfirmado?.total) && cadastroConfirmado.total > 0 ? cadastroConfirmado.total : null;
 
     // Abrir NÃO é confirmação: memória somente na conclusão comprovada.
 
@@ -3862,7 +3919,7 @@
     salvarEstado({
       ...estado,
       etapa: 'abrindo_tela_recebimento',
-      crfExec: crfExecAtual(estado, nota) ? {...crfExecAtual(estado,nota),totalizacaoOk:false,pedidoVarredura:null,autorizacao:null,selecao:null} : crfNovo(estado,nota),
+      crfExec: {...(crfExecAtual(estado, nota) ? {...crfExecAtual(estado,nota),totalizacaoOk:false,pedidoVarredura:null,autorizacao:null,selecao:null} : crfNovo(estado,nota)), totalFaturados},
       preCadastroEsperaDesde: 0,
       mensagem: `Abrindo ${nota.nota || `nfKey ${nota.nfKey}`} — comprador: ${nota.comprador}.`,
       nfKeyAtual: nota.nfKey,
@@ -3980,7 +4037,7 @@
 
     const estado = lerEstado();
     if (!estado.fila.length || estado.indiceAtual >= estado.fila.length) return;
-    if (estado.pausado && etapaTecnicaDePedidos(estado.etapa) && lerAjustes().pularFalhasPesquisaPedidos) {
+    if (estado.pausado && etapaTecnicaDePedidos(estado.etapa) && podeAdiarFalhaTecnicaPedidos()) {
       if (paginaAtual() === 'consulta' && estado.controladorId !== ABA_ID) salvarEstado({ ...estado, controladorId: ABA_ID });
       // Na janela da nota o controlador observará a mesma pausa e a opção ativa.
       // Não reinicia o watchdog nem repete a ação de recuperação.
@@ -4304,7 +4361,7 @@
     // Há um estado da Bluesoft em que a página mostra apenas o título
     // "Pedidos vinculados", sem grade, sem pedidoKeys, sem botão Vincular e
     // sem Prosseguir. Neste caso não existe pedido apresentado ao robô para
-    // tentar vínculo. A nota atual deve ser abortada e a fila deve continuar.
+    // tentar vínculo nesta tela. A busca nativa ainda precisa ser executada.
     const formExibePedidos = document.querySelector('#formExibePedidos');
     const possuiPedidoVinculado = Boolean(document.querySelector('#dadosPedidos tbody tr'));
     const possuiTelaSelecaoPedidos = Boolean(document.querySelector('#formPedidos input[name="pedidoKeys"], #formPedidos #btnVincular'));
@@ -4554,7 +4611,7 @@
     const motivo = `Falha técnica de pedidos: ${detalhe}`;
     salvarEstado({ ...estado, fila, divergenciaPendente: null, pausado: true,
       etapaAntesPausa: estado.etapa, etapa: 'pausa_tecnica_pedidos',
-      mensagem: lerAjustes().pularFalhasPesquisaPedidos
+      mensagem: podeAdiarFalhaTecnicaPedidos()
         ? `${motivo} Adiamento automático solicitado à consulta.`
         : `${motivo} NF preservada; confira a tela e use Retomar. Não repita o X sem confirmação.` });
     registrar(motivo, 'aviso');
@@ -4570,7 +4627,7 @@
   }
 
   function adiarFalhaTecnicaPeloControlador(estado = lerEstado()) {
-    if (paginaAtual() !== 'consulta' || !lerAjustes().pularFalhasPesquisaPedidos ||
+    if (paginaAtual() !== 'consulta' || !podeAdiarFalhaTecnicaPedidos() ||
         !estado.executando || !estado.pausado || !etapaTecnicaDePedidos(estado.etapa) ||
         estado.modoExecucao !== 'lancar' || estado.controladorId !== ABA_ID) return false;
     const nota = notaAtual(estado);
@@ -4601,6 +4658,7 @@
         if (id?.nfKey ? somenteNumeros(id.nfKey) !== nf : nfUrl !== nf) {
           return bloquearAdiamentoTecnico(estado, 'A janela rastreada pertence a outra NF ou não tem identidade confirmada.');
         }
+        if (!podeAdiarFalhaTecnicaPedidos()) return false;
         popup.close();
         if (!popup.closed) return bloquearAdiamentoTecnico(estado, 'O navegador não confirmou o fechamento da janela.');
       }
@@ -4612,6 +4670,7 @@
     if (atual.indiceAtual !== estado.indiceAtual || somenteNumeros(notaAtual(atual)?.nfKey) !== nf ||
         !atual.executando || !atual.pausado || !etapaTecnicaDePedidos(atual.etapa) ||
         atual.controladorId !== ABA_ID) return true;
+    if (!podeAdiarFalhaTecnicaPedidos()) return false;
     janelaNota = null;
     const detalhe = normalizarTexto(notaAtual(atual)?.detalheStatus || atual.mensagem);
     finalizarNotaAtual('adiada_tecnica', `Adiada para revisão futura (falha técnica de pedidos): ${detalhe}`, { marcarVerificada: false });
@@ -5448,7 +5507,7 @@
       // O resultado "manual" pode significar APENAS que havia um pedido
       // disponível. Nesse caso, o marcador informa 1 selecionado, mas o
       // checkbox real pode continuar desmarcado. Verificar, marcar e vincular.
-      // CRF 0.5.33: única opção elegível, identificada pela extensão 1.0.18.
+      // CRF 0.5.35: única opção elegível, identificada pela extensão 1.0.18.
       // Tenta o vínculo nativo; não registra cobertura comercial presumida.
       if (checkboxes.length === 1 && analise.dataset.crfPedidoUnico === String(checkboxes[0].value) &&
           analise.dataset.crfPedidoUnico && !checkboxes[0].disabled && elementoVisivel(checkboxes[0]) &&
@@ -5531,45 +5590,84 @@
     );
   }
 
-  // Use Ctrl + F e procure por: TRATAR PEDIDOS SEM PEDIDO
+  // CRF 0.5.37: retorno nativo vazio também pode ser resultado de busca.
+  // A ausência inicial de vínculo não prova ausência de pedidos. Uma página
+  // inalterada após um clique tampouco prova que a busca foi executada.
+  let crfFormOrigemBuscaOutros = null;
+  function crfRetornoVazioBuscaOutros(origem, atual) {
+    if (!origem || origem.nf !== atual.nf || !origem.cid || origem.cid !== atual.cid ||
+        !origem.execucao || origem.execucao !== atual.execucao || !atual.estruturaVazia ||
+        !atual.acaoConfirmada || !Number.isFinite(origem.em) || origem.em <= 0) return false;
+    // Navegação nativa posterior à ação, nunca recarga manual, back/forward
+    // ou simples reinjeção do userscript no mesmo documento.
+    if (atual.documento !== origem.documento) {
+      return atual.tipoNavegacao === 'navigate' && Number.isFinite(atual.origemTempo) &&
+        atual.origemTempo >= origem.em && atual.origemTempo > origem.origemTempo &&
+        (atual.http === 0 || (atual.http >= 200 && atual.http < 300));
+    }
+    // Suporte à eventual atualização AJAX: exigir substituição do formulário
+    // original pelo ERP, não mera espera com a mesma página.
+    return atual.formularioSubstituido === true;
+  }
+
   function tratarPedidosSemPedido() {
     if (tratarDesvinculacaoCorretivaDePedidos()) return;
+    const estado = lerEstado();
     const form = document.querySelector('#formExibePedidos');
-    if (!form || carregamentoVisivel()) return;
-    const nf = somenteNumeros(notaAtual()?.nfKey);
-    const nfForm = somenteNumeros(form.querySelector('input[name="nfKey"]')?.value);
-    if (!nf || nfForm !== nf || nfKeyDaPagina() !== nf) {
+    if (!form || document.readyState !== 'complete' || carregamentoVisivel()) return;
+    const nf = somenteNumeros(notaAtual(estado)?.nfKey);
+    const nfForm = somenteNumeros(form.querySelector('input[name="nfKey"], input[name="notaFiscalKey"]')?.value);
+    const cid = form.querySelector('input[name="conversationId"]')?.value || '';
+    const execucao = crfExecAtual(estado)?.id || '';
+    if (!nf || nfForm !== nf || nfKeyDaPagina() !== nf || !cid || !execucao) {
       pausarFalhaTecnicaPedidos('Identidade não comprovada na tela de pedidos vazia.');
       return;
     }
-
-    const linhasVinculadas = Array.from(document.querySelectorAll('#dadosPedidos tbody tr'));
-    const pedidosDisponiveis = Array.from(document.querySelectorAll('#formPedidos input[name="pedidoKeys"]'));
-    const botaoVincular = document.querySelector('#formPedidos #btnVincular');
-    const botaoProsseguir = document.querySelector('#btnProsseguirParaEditarItens');
-    const botaoVincularOutros = Array.from(document.querySelectorAll('button'))
-      .find((botao) => String(botao.getAttribute('onclick') || '').includes('vincularOutrosPedidos'));
-
-    // Se qualquer pedido ou caminho normal apareceu enquanto esperávamos, não
-    // aborta. O detector de telas assumirá a etapa correta no próximo ciclo.
-    if (linhasVinculadas.length || pedidosDisponiveis.length || botaoVincular || botaoProsseguir) return;
-
-    const assinatura = [
-      normalizarTexto(document.querySelector('.page-subtitle')?.textContent),
-      form.querySelector('input[name="nfKey"]')?.value || '',
-      linhasVinculadas.length,
-      pedidosDisponiveis.length,
-      Boolean(botaoVincularOutros),
-    ].join('|');
-
-    // Aguarda alguns segundos para não confundir uma montagem parcial da tela
-    // com uma ausência real de pedidos.
-    if (!ficouEstavel('pedidos_sem_pedido', assinatura, 1800)) return;
-
-    registrarDivergenciaNota('sem_pedido');
-    abortarAutomaticamente(
-      'A Bluesoft chegou em “Pedidos vinculados”, mas não apresentou nenhum pedido vinculado ou disponível para tentar vínculo.',
-    );
+    if (document.querySelector('#dadosPedidos tbody tr, #formPedidos, input[name="pedidoKeys"], #btnVincular, #btnProsseguirParaEditarItens, #formExibeItensNaoPedidos, [onclick*="desvincularPedido"]')) return;
+    const botao = Array.from(document.querySelectorAll('button')).find(b => String(b.getAttribute('onclick') || '').includes('vincularOutrosPedidos'));
+    const titulo = normalizarComparacao(document.querySelector('.page-subtitle')?.textContent);
+    const erro = normalizarComparacao(mensagemErroVisivel());
+    const negativa = /^nenhum pedido foi encontrado[.!]?$/.test(erro);
+    const fatal = erroFatalDaPagina();
+    const estruturaVazia = titulo === 'pedidos vinculados' && !!botao && elementoVisivel(botao) &&
+      !!document.querySelector('#btnCriarPedidoBaseadoNf') && !form.querySelector('#pedidoAtualKey')?.value;
+    const chave = `${nf}:buscar_pedidos_sem_vinculo`;
+    const acao = `${nf}:pedidos:buscar_outros`;
+    const tentativas = estado.tentativas || {};
+    const origem = tentativas[`${chave}:origem`];
+    const nav = performance.getEntriesByType('navigation')[0];
+    const atual = {nf,cid,execucao,documento:ABA_ID,origemTempo:performance.timeOrigin,
+      tipoNavegacao:nav?.type || '',http:Number(nav?.responseStatus || 0),estruturaVazia,
+      acaoConfirmada:estado.acaoAtual === acao && estado.acaoDocumentoId === origem?.documento &&
+        Number(estado.acaoSolicitadaEm || 0) >= Number(origem?.em || 0),
+      formularioSubstituido:!!crfFormOrigemBuscaOutros && crfFormOrigemBuscaOutros !== form && !crfFormOrigemBuscaOutros.isConnected};
+    const retornoVazio = crfRetornoVazioBuscaOutros(origem, atual);
+    if (!ficouEstavel(`pedidos_sem_vinculo:${nf}`, `${nf}|${cid}|${titulo}|${erro}|${fatal}|${!!botao}|${botao?.disabled}|${estado.acaoAtual}|${retornoVazio}`, 1800)) return;
+    if (fatal || (erro && !negativa)) { pausarFalhaTecnicaPedidos(`Erro ao consultar pedidos: ${fatal || erro}`); return; }
+    if (negativa || retornoVazio) {
+      registrar(negativa ? 'Bluesoft informou que nenhum pedido foi encontrado.' :
+        'Busca nativa concluída: a Bluesoft retornou Pedidos vinculados sem grade, vínculo ou opção de Prosseguir.', 'info');
+      registrarDivergenciaNota('sem_pedido');
+      const motivo = 'Sem pedido: Nenhum pedido foi encontrado pela Bluesoft após buscar pedidos disponíveis.';
+      // Manter o registro das divergências anteriores se a nota for abortada.
+      // Em pausa manual, a pendência pode ser resolvida pelo operador.
+      if (lerAjustes().autoAbortar && crfExecAtual()?.bloqueios.length) crfAcumular('sem_pedido', motivo);
+      abortarAutomaticamente(motivo);
+      return;
+    }
+    if (tentativas[chave]) {
+      if (estado.acaoAtual === acao && Date.now() - Number(estado.acaoSolicitadaEm || 0) < TEMPO_MAXIMO_CORRECAO_PEDIDOS) return;
+      pausarAutomacao(`Busca inconclusiva: não houve retorno nativo vazio confirmado (nova página: ${origem ? atual.documento !== origem.documento : 'sem origem'}; navegação: ${atual.tipoNavegacao || '?'}; formulário substituído: ${atual.formularioSubstituido}). Nenhum pedido foi descartado.`, 'pedido_busca_inconclusiva');
+      return;
+    }
+    if (!botaoPronto(botao)) {
+      pausarAutomacao('Não há botão de busca de pedidos disponível nesta tela vazia. Não é prova de ausência de pedido.', 'pedido_busca_inconclusiva');
+      return;
+    }
+    const origemNova = {nf,cid,execucao,documento:ABA_ID,origemTempo:performance.timeOrigin,em:Date.now()};
+    crfFormOrigemBuscaOutros = form;
+    salvarEstado({...estado, tentativas:{...tentativas,[chave]:1,[`${chave}:origem`]:origemNova}});
+    solicitarAcao(acao,'selecao_pedidos','Nenhum vínculo atual; consultando pedidos pelo botão Vincular outros pedidos (uma tentativa).',botao);
   }
 
   // CORRECAO_UNICA_PEDIDOS: entrada direta em Pedidos vinculados.
@@ -6440,7 +6538,16 @@
 
     const rec = recuperacaoPedidosDaNota(notaAtual(estado), estado);
     const emCorrecao = rec && ['voltando', 'desvinculando'].includes(rec.fase);
-    const acaoPedidos = /:recuperacao_pedidos:|:pedidos:vincular$/.test(estado.acaoAtual || '');
+    const acaoPedidos = /:recuperacao_pedidos:|:pedidos:(?:vincular|buscar_outros)$/.test(estado.acaoAtual || '');
+    // A tela de vínculos vazia pode ser o retorno da tentativa de vínculo.
+    // Não esperar 60s ignorando um botão nativo de pesquisa disponível.
+    if (!emCorrecao && acaoPedidos && !carregamentoVisivel() && !erroFatalDaPagina()
+      && detectarTelaDoFluxo() === 'pedidos_sem_pedido') {
+      // Durante o clique anterior, aguardar a troca do documento (ou a
+      // resposta nativa explícita); não atuar sobre uma montagem transitória.
+      tratarPedidosSemPedido();
+      return;
+    }
     if (emCorrecao) {
       const telaCorrecao = detectarTelaDoFluxo();
       const desde = Number(rec.aguardandoDesde || estado.acaoSolicitadaEm || rec.iniciadaEm || 0);
@@ -6496,7 +6603,7 @@
       rodape_calculo_imposto: 'Tela de cálculo do imposto reconhecida; aguardando os valores estabilizarem para Prosseguir.',
       frete: 'Aguardando a Bluesoft terminar os ajustes automáticos do frete.',
       selecao_pedidos: 'Aguardando a análise automática selecionar o pedido correto.',
-      pedidos_sem_pedido: 'Nenhum pedido foi apresentado para vínculo; confirmando antes de abortar somente esta nota.',
+      pedidos_sem_pedido: 'Nenhum vínculo atual; buscando pedidos disponíveis antes de classificar.',
       pedidos_vinculados: 'Conferindo se restou algum item sem vínculo.',
       itens_nao_encontrados: 'Itens não encontrados no(s) pedido(s): tentando uma única correção do vínculo; se persistir, abortando a nota.',
       divergencia_regras_fiscais_regra_diferente: 'Divergência fiscal com opção “Prosseguir com regras diferentes”; esta opção só será tentada uma vez.',
@@ -6605,7 +6712,7 @@
 
   function statusVisual(estado) {
     if (estado.etapa === 'fila_concluida') return { texto: 'Concluído', classe: 'concluido' };
-    if (estado.pausado && etapaTecnicaDePedidos(estado.etapa) && lerAjustes().pularFalhasPesquisaPedidos) return { texto: 'Adiando', classe: 'executando' };
+    if (estado.pausado && etapaTecnicaDePedidos(estado.etapa) && podeAdiarFalhaTecnicaPedidos()) return { texto: 'Adiando', classe: 'executando' };
     if (estado.pausado) return { texto: 'Pausado', classe: 'pausado' };
     if (estado.executando) return { texto: 'Executando', classe: 'executando' };
     return { texto: 'Parado', classe: 'parado' };
@@ -6821,7 +6928,10 @@
     painel.querySelector('[data-rln="auto-aprovar"]').checked = ajustes.autoAprovacaoDivergencias;
     painel.querySelector('[data-rln="auto-abortar"]').checked = ajustes.autoAbortar;
     painel.querySelector('[data-rln="pedidos-antigos"]').value = ajustes.modoPedidosCRF;
-    painel.querySelector('[data-rln="pular-tecnica"]').checked = ajustes.pularFalhasPesquisaPedidos;
+    const pularTecnica = painel.querySelector('[data-rln="pular-tecnica"]');
+    pularTecnica.checked = podeAdiarFalhaTecnicaPedidos(ajustes);
+    pularTecnica.disabled = !ajustes.autoAbortar;
+    pularTecnica.title = ajustes.autoAbortar ? 'Adiar falhas técnicas sem registrar divergência.' : 'AutoAbortar desligado: nenhum adiamento técnico automático.';
     const lista = painel.querySelector('[data-rln="lista"]');
     const htmlLista = estado.fila.map((nota, indice) => {
       const atualClasse = indice === estado.indiceAtual ? ' atual' : '';
@@ -6941,8 +7051,8 @@
           <label class="rln-opcao-auto rln-opcao-ordem-pedidos" title="Melhor: cobertura e preço; antigo/novo: ordem cronológica.">
             <span>Pedidos</span><select data-rln="pedidos-antigos"><option value="melhor">Melhor</option><option value="antigo">+ antigo</option><option value="novo">+ novo</option></select>
           </label>
-          <label class="rln-opcao-auto rln-opcao-pular-tecnica" title="AutoAbortar de falhas técnicas de pedidos: adia a NF, inclusive falha de vínculo/desvínculo e janela fechada, sem divergência nem memória. Independente de AutoAbortar. Protege janelas não identificadas.">
-            <input data-rln="pular-tecnica" type="checkbox" ${ajustes.pularFalhasPesquisaPedidos ? 'checked' : ''}>
+          <label class="rln-opcao-auto rln-opcao-pular-tecnica" title="AutoAbortar de falhas técnicas de pedidos: adia a NF, inclusive falha de vínculo/desvínculo e janela fechada, sem divergência nem memória. Só funciona com AutoAbortar ligado. Desligado, preserva a NF para inspeção. Protege janelas não identificadas.">
+            <input data-rln="pular-tecnica" type="checkbox" ${podeAdiarFalhaTecnicaPedidos(ajustes) ? 'checked' : ''} ${!ajustes.autoAbortar ? 'disabled' : ''}>
             <span>Pular f. téc.</span>
           </label>
         </div>
@@ -7290,6 +7400,7 @@
       registrar(`Pedidos: ${modo} (próxima pesquisa).`,'info');
     });
     raiz.querySelector('[data-rln="pular-tecnica"]').addEventListener('change', (evento) => {
+      if (!lerAjustes().autoAbortar) { atualizarPainel(); return; }
       salvarAjustes({ pularFalhasPesquisaPedidos: evento.target.checked });
       registrar(evento.target.checked
         ? 'Pular falha técnica de pedidos ativado: adia a NF sem divergência nem memória; preferência salva.'
@@ -7299,7 +7410,8 @@
       salvarAjustes({ autoAbortar: evento.target.checked });
       registrar(evento.target.checked
         ? 'AutoAbortar ativado: erros automáticos podem seguir para a próxima nota; preferência salva.'
-        : 'AutoAbortar desativado: erros pausam a nota e preservam a janela; preferência salva.', 'info');
+        : 'AutoAbortar desativado: erros e falhas técnicas de pedidos pausam a nota e preservam a janela; preferência salva.', 'info');
+      atualizarPainel();
     });
     atualizarPainel();
     atualizarMarcacoesDaGrade();
