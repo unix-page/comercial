@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Robô Lançador de Notas — Bluesoft
 // @namespace    https://erp.bluesoft.com.br/
-// @version      0.5.39
+// @version      0.5.40
 // @description  CRF: catálogo dinâmico, compradores ignorados persistentes e cache SEFAZ; preserva fluxo e memórias.
 // @author       Elias + ChatGPT
 // @match        https://erp.bluesoft.com.br/*
@@ -11,7 +11,7 @@
 // @require      https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js
 // @grant        none
 // ==/UserScript==
-// Robo_Lancador/Bluesoft_Robo_Lancador_v0.5.39.user.js
+// Robo_Lancador/Bluesoft_Robo_Lancador_v0.5.40.user.js
 
 (function () {
   'use strict';
@@ -56,7 +56,7 @@
     distanciaInferior: 72,
   };
 
-  const VERSAO = '0.5.39';
+  const VERSAO = '0.5.40';
   const URL_CONSULTA = '/flex/operacao/consultaErrosImportacaoNfe/index.action';
   const URL_RECEBIMENTO = '/flex/comercial/recebimentoMercadorias/prosseguirComRecebimento.action';
   const URL_DIVERGENCIA_FINANCEIRA = '/flex/erp-app/areas/operacao/recebimento/divergencia-financeira/divergencia-financeira.index.jsp';
@@ -6161,15 +6161,25 @@
 
     const r=crfExecAtual(), nota=notaAtual();
     if(!r){pausarAutomacao('CRF: execução ausente. Reinicie a fila na nova versão.');return;}
+    // CRF 0.5.40: o formulário nativo é substituído na troca de item.
+    // Uma ausência transitória não revoga a autorização da execução em andamento.
     const w=document.querySelector('#bsa-auto-aprovacao-wrapper');
     const checkbox=w?.querySelector('input[type="checkbox"]');
-    if(!w||!checkbox||w.dataset.crfProtocolo!=='2'){
-      if(ficouEstavel('crf_ext_ausente',location.href,12000))pausarAutomacao('Instale a extensão CRF 1.0.16 correspondente. Nenhuma aprovação solicitada.');return;
-    }
     const cid=form.querySelector('[name="conversationId"]')?.value;
-    if(!cid){pausarAutomacao('CRF: sessão da divergência não identificada.');return;}
     let p=r.pedidoVarredura;
-    if(p&&p.cid!==cid){pausarAutomacao('CRF: sessão da varredura mudou; não repetir aprovações.');return;}
+    // Sessão diferente continua sendo motivo de pausa imediata, mesmo sem wrapper.
+    if(p&&cid&&p.cid!==cid){pausarAutomacao('CRF: sessão da varredura mudou; não repetir aprovações.');return;}
+    const assinaturaPonte=`${r.nfKey}|${r.id}|${p?.id||'inicio'}`;
+    const pontePronta=!!w&&!!checkbox&&w.dataset.crfProtocolo==='2';
+    if(!pontePronta){
+      const detalhe=!w?'controle ausente':!checkbox?'checkbox ausente':`protocolo ${w.dataset.crfProtocolo||'ausente'} (esperado 2)`;
+      if(p){
+        if(ficouEstavel('crf_ponte_sem_prova',assinaturaPonte,60000))pausarAutomacao(`CRF: comunicação com a varredura interrompida há 60 s (${detalhe}). Pedido já solicitado; não repetir aprovações.`);
+      }else if(ficouEstavel('crf_ext_ausente',assinaturaPonte,12000))pausarAutomacao(`CRF: extensão de divergências indisponível (${detalhe}). Nenhuma varredura solicitada nesta execução.`);
+      return;
+    }
+    estabilidadePorChave.delete('crf_ext_ausente');
+    if(!cid){pausarAutomacao('CRF: sessão da divergência não identificada.');return;}
     if(!p){
       if(!ficouEstavel('crf_iniciar_varredura',`${r.id}|${cid}|${produtos.options.length}`,1200))return;
       if(checkbox.checked){pausarAutomacao('CRF: outra varredura já ativa; não vou assumir a execução.');return;}
@@ -6180,8 +6190,11 @@
     }
     let rel;try{rel=JSON.parse(w.dataset.crfVarredura||'null');}catch(_){}
     if(!crfRelatorioValido(rel,p,cid)){
-      if(Date.now()-p.em>30000)pausarAutomacao('CRF: varredura não confirmou o pedido do Robô. Não avançar.');return;
+      // Mesmo relógio da ausência do wrapper. Só um relatório válido o zera.
+      // Não contar desde o início do pedido: o DOM pode ser reconstruído muitas vezes.
+      if(ficouEstavel('crf_ponte_sem_prova',assinaturaPonte,60000))pausarAutomacao('CRF: 60 s sem relatório válido da varredura solicitada. Não avançar nem repetir aprovações.');return;
     }
+    estabilidadePorChave.delete('crf_ponte_sem_prova');
     if(['varrer','aprovar','concluida'].includes(rel.estado)){
       if(Date.now()-rel.atualizadoEm>60000)pausarAutomacao('CRF: varredura sem progresso; confira a tela antes de retomar.');
       return;
