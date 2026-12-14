@@ -1,0 +1,1298 @@
+// Bluesoft_Relatorio_NF_Recebidas_v2.3.3.user.js
+// ==UserScript==
+// @name         Bluesoft • NF Recebidas | Vencimentos e Impressão por Tipo
+// @namespace    clncentral/bluesoft
+// @version      2.3.3
+// @description  Imprime parcelas por NF única, confere vencimentos e consulta usuários de Receber/Recebido e resume lançamentos por usuário no relatório A4 retrato.
+// @author       CLN Central
+// @match        https://erp.bluesoft.com.br/flex/report/index/estoquenfe/entrada/NotaFiscalRecebidaReport.report*
+// @run-at       document-idle
+// @grant        none
+// ==/UserScript==
+
+(() => {
+  'use strict';
+
+  const PREFIX = 'cln-nf-';
+  const MAX_SOURCE_ROWS = 4000;
+  const MAX_DISTINCT_NFS = 20000;
+  const FETCH_CONCURRENCY = 5;
+  const HISTORY_CONCURRENCY = 4;
+  const FETCH_TIMEOUT_MS = 12000;
+  const TRANSFER = 'Transferências entre lojas';
+  const SERVICE = 'NFS-e';
+  const OTHER = 'Outras operações';
+  const UNKNOWN = 'Natureza não identificada';
+  const MAPPING = new Map([['C|1102','Mercadorias'],['C|1403','Mercadorias'],['C|2102','Mercadorias'],['C|1556','Despesas'],['C|2556','Despesas'],['C|1933',SERVICE],['C|2933',SERVICE]]);
+  const CACHE_KEY = 'cln958:natureza:v2.1.2';
+  const CACHE_TTL = 24 * 60 * 60 * 1000;
+  let natureCache = {};
+  try { natureCache = JSON.parse(sessionStorage.getItem(CACHE_KEY) || '{}') || {}; } catch (_) {}
+  const requests = new WeakMap();
+  // A omissão é apenas na impressão: T.N e Nº Parcela continuam disponíveis para as regras internas.
+  const OMIT_COLUMNS = new Set(['dataVencimento', 'valorPagamentoParcela', 'valorFatura']);
+  const PRINT_HIDE_COLUMNS = new Set(['serie', 'cofGrupo', 'cofNf', 'quantidadeRecebida', 'contratoFornecimentoKey', 'cartaCorrecaoKey']);
+  const LABELS = {
+    numero: 'Nº NF', serie: 'Série', lojaKey: 'Loja', nomeAbreviadoPessoa: 'Fornecedor',
+    cofGrupo: 'Tipo', cofNf: 'CFOP', cpfCnpj: 'CPF/CNPJ',
+    dataEmissao: 'Emissão', dataRecebimento: 'Recebimento',
+    quantidadeRecebida: 'Qtde Rec.', valorTotalNota: 'Valor NF',
+    valorTotalProdutoNf: 'Valor produtos', valorDescontoNf: 'Desconto NF',
+    valorPisNf: 'PIS', valorCofinsNf: 'COFINS', valorIpiNf: 'IPI',
+    valorIcmsNf: 'ICMS', valorIcmsStNf: 'ICMS-ST', valorFcpStNf: 'FCP-ST',
+    valorDevolucoesNoAtoNf: 'Devol. no ato', valorDevolucoesAposNf: 'Devol. após',
+    descontoFinanceiro: 'Desc. financeiro', apKey: 'Nº AP',
+    contratoFornecimentoKey: 'C.F.', cartaCorrecaoKey: 'C/C',
+    dataVencimento: 'Vencimento', valorPagamentoParcela: 'Nº Parcela', valorFatura: 'Valor parcela'
+  };
+  const MONEY_COLUMNS = new Set([
+    'valorTotalNota', 'valorTotalProdutoNf', 'valorDescontoNf', 'valorPisNf',
+    'valorCofinsNf', 'valorIpiNf', 'valorIcmsNf', 'valorIcmsStNf',
+    'valorFcpStNf', 'valorDevolucoesNoAtoNf', 'valorDevolucoesAposNf',
+    'descontoFinanceiro'
+  ]);
+  const currency = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
+  const state = {
+    generation: 0,
+    snapshot: null,
+    activeRequest: null,
+    report: null,
+    inflight: null,
+    classified: new Map(),
+    keysByIndex: new Map(),
+    refreshTimer: 0,
+    paintTimer: 0,
+    statusText: '',
+    building: false,
+    initiated: false,
+    autoAttemptedGeneration: -1,
+    searchPending: false,
+    searchChangedAt: 0,
+    searchLastSignalAt: 0,
+    searchStartedAt: 0,
+    searchAjaxFinished: false,
+    searchOldGrid: null,
+    searchOldPager: '',
+    searchOldFirstRow: null,
+    queuedPrint: false,
+    printGoodsOnly: false,
+    watchdog: null
+  };
+
+  function htmlSafe(value) {
+    return String(value ?? '').replace(/[&<>"']/g, c =>
+      ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
+  }
+
+  function text(value) {
+    if (value === null || value === undefined) return '';
+    if (value instanceof Date && !Number.isNaN(value.valueOf())) {
+      return `${String(value.getDate()).padStart(2, '0')}/${String(value.getMonth() + 1).padStart(2, '0')}/${value.getFullYear()}`;
+    }
+    if (typeof value === 'object') {
+      for (const p of ['formattedValue', 'displayValue', 'label', 'text', 'value']) {
+        if (value[p] !== undefined && typeof value[p] !== 'object') return text(value[p]);
+      }
+      return '';
+    }
+    const raw = String(value).trim();
+    if (/^\s*</.test(raw) && />/.test(raw)) {
+      const temp = document.createElement('div');
+      temp.innerHTML = raw;
+      return (temp.textContent || '').trim();
+    }
+    return raw;
+  }
+
+  function parseMoney(value) {
+    const raw = text(value).replace(/[^\d,.\-]/g, '');
+    if (!raw) return null;
+    const cleaned = raw.includes(',') ? raw.replace(/\./g, '').replace(',', '.') : raw;
+    const result = Number(cleaned);
+    return Number.isFinite(result) ? result : null;
+  }
+
+  function money(value) {
+    const parsed = parseMoney(value);
+    return parsed === null ? '—' : currency.format(parsed);
+  }
+
+  function parseDateBR(value) {
+    const raw = text(value);
+    const br = raw.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+    const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s]|$)/);
+    if (!br && !iso) return null;
+    const day = Number(br ? br[1] : iso[3]);
+    const month = Number(br ? br[2] : iso[2]);
+    const year = Number(br ? br[3] : iso[1]);
+    const d = new Date(year, month - 1, day);
+    if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) return null;
+    return year * 10000 + month * 100 + day;
+  }
+
+  function todayKey() {
+    const now = new Date();
+    return now.getFullYear() * 10000 + (now.getMonth() + 1) * 100 + now.getDate();
+  }
+
+  function expiration(value) {
+    const key = parseDateBR(value);
+    if (key === null) return {code: 'sem', label: 'Sem vencimento'};
+    const today = todayKey();
+    if (key < today) return {code: 'vencida', label: 'Vencida'};
+    if (key === today) return {code: 'hoje', label: 'Vence hoje'};
+    return {code: 'emdia', label: 'Não vencida'};
+  }
+
+  function typeName(value) {
+    return ({C:'Compra', B:'Bonificação', O:'Entre lojas', T:'Entre lojas', A:'Outras operações'})[text(value).toUpperCase()] || text(value) || '—';
+  }
+
+  function nfKeyFrom(value) {
+    return String(value || '').match(/nfKey\s*=\s*(\d+)/i)?.[1] || '';
+  }
+
+  function nfKeyFromItem(item) {
+    for (const key of ['nfKey', 'notaFiscalKey', 'notaFiscalId', 'idNotaFiscal']) {
+      if (/^\d+$/.test(String(item?.[key] ?? ''))) return String(item[key]);
+    }
+    for (const value of [item?.numero, item?.url, item?.link, item?.numeroNotaFiscal]) {
+      const found = nfKeyFrom(value);
+      if (found) return found;
+    }
+    return '';
+  }
+
+  function noteLink(key) {
+    return `/flex/comercial/consultaNotaFiscal/visualizar.action?nfKey=${encodeURIComponent(key)}`;
+  }
+
+  // O histórico é consultado na sessão do operador e somente para as NFs do resultado atual.
+  function historyLink(key) {
+    return `/flex/comercial/statusRecebimentoMercadorias/exibirHistorico.action?nfKey=${encodeURIComponent(key)}`;
+  }
+
+  function normalizeHistoryLabel(value) {
+    return text(value).normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+      .replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  function historyTimestamp(value) {
+    // Data e hora brasileiras: DD/MM/AAAA HH:MM:SS. Não confiar na ordem visual da tabela.
+    const found = text(value).match(/(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2})(?::(\d{2}))?/);
+    if (!found) return null;
+    const [,dd,mm,yyyy,hh,mi,ss='00'] = found;
+    const d = new Date(+yyyy, +mm-1, +dd, +hh, +mi, +ss);
+    if (d.getFullYear() !== +yyyy || d.getMonth() !== +mm-1 || d.getDate() !== +dd ||
+        d.getHours() !== +hh || d.getMinutes() !== +mi || d.getSeconds() !== +ss) return null;
+    return d.getTime();
+  }
+
+  function extractHistoryUsers(doc) {
+    const table = doc.querySelector('table#dados');
+    if (!table) throw Object.assign(new Error('Tabela de histórico ausente'), {code:'NO_HISTORY_TABLE'});
+    const headers = [...table.querySelectorAll('thead th')].map(th => normalizeHistoryLabel(th.textContent));
+    const occurrenceCol = headers.indexOf('ocorrencia');
+    const dateCol = headers.indexOf('data');
+    const userCol = headers.indexOf('usuario');
+    if (occurrenceCol < 0 || dateCol < 0 || userCol < 0) {
+      throw new Error('Estrutura de histórico diferente da esperada');
+    }
+    const latest = {
+      receber: {timestamp: -Infinity, user:''},
+      recebido: {timestamp: -Infinity, user:''}
+    };
+    for (const row of table.querySelectorAll('tbody tr')) {
+      const cells = [...row.querySelectorAll(':scope > td')];
+      const occurrence = normalizeHistoryLabel(cells[occurrenceCol]?.textContent);
+      if (occurrence !== 'receber' && occurrence !== 'recebido') continue;
+      const stamp = historyTimestamp(cells[dateCol]?.textContent);
+      const user = text(cells[userCol]?.textContent);
+      if (stamp !== null && user && stamp > latest[occurrence].timestamp) {
+        latest[occurrence] = {timestamp:stamp, user};
+      }
+    }
+    return {
+      lastReceber: latest.receber.user || '—',
+      recebidoPor: latest.recebido.user || '—'
+    };
+  }
+
+  async function fetchHistoryUsers(nfKey) {
+    const abort = new AbortController();
+    const timeout = setTimeout(() => abort.abort(), FETCH_TIMEOUT_MS);
+    try {
+      const response = await fetch(historyLink(nfKey), {
+        method:'GET', credentials:'same-origin', cache:'no-store', signal:abort.signal,
+        headers:{Accept:'text/html'}
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+      return extractHistoryUsers(doc);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  function getColumns() {
+    const visible = (document.querySelector('#formSearchReport #visibleColumns')?.value || '')
+      .split(',').map(s => s.trim()).filter(Boolean);
+    const headers = [...document.querySelectorAll('#grid .slick-pane-header.slick-pane-left .slick-header-column')];
+    if (headers.length) {
+      return headers.map((header, index) => {
+        const key = Object.keys(LABELS).find(k => (header.id || '').endsWith(k)) || visible[index] || `col${index}`;
+        return {key, index, label:(header.querySelector('.slick-column-name')?.textContent || LABELS[key] || key).trim()};
+      });
+    }
+    return visible.map((key, index) => ({key, index, label:LABELS[key] || key}));
+  }
+
+
+
+  function isFirstParcel(value) {
+    return /^0*1(?:\s*\/\s*\d+)?$/.test(text(value));
+  }
+
+  function formatDateKey(key) {
+    const d = String(key).padStart(8,'0');
+    return `${d.slice(6,8)}/${d.slice(4,6)}/${d.slice(0,4)}`;
+  }
+
+  function firstDueLabel(note) {
+    if (note._firstDates.size === 1 && !note._firstInvalid) {
+      return formatDateKey([...note._firstDates][0]);
+    }
+    if (note._firstDates.size > 1 || note._firstInvalid || note._dates.size) return 'Não id.';
+    return '—';
+  }
+
+  // Mantém os registros financeiros do JSON separados dos dados únicos da NF.
+  function parcelNumber(value) {
+    const m=text(value).match(/^(\d+)(?:\s*\/\s*(\d+))?$/);
+    if(!m)return null;
+    const number=Number(m[1]), total=m[2]?Number(m[2]):null;
+    return Number.isSafeInteger(number)&&number>0&&(total===null||Number.isSafeInteger(total)&&total>=number)?{number,total}:null;
+  }
+  function parcelRecord(row) {
+    const raw=text(row.valorPagamentoParcela), due=text(row.dataVencimento), ap=text(row.apKey), amount=parseMoney(row.valorFatura);
+    const index=parcelNumber(raw);
+    const key=parseDateBR(due);
+    return {raw,number:index?.number??null,total:index?.total??null,due:key===null?due:formatDateKey(key),ap,amount,empty:!raw&&!due&&!ap&&amount===null};
+  }
+  function finishParcels(note) {
+    const seen=new Set(), rows=[];
+    for(const p of note._parcelRows){
+      // Identical financial rows with a numbered parcel can be de-duplicated;
+      // never collapse distinct dates, amounts, or APs, nor guess an unidentified parcel.
+      const k=JSON.stringify([p.number??p.raw,p.total,p.due,p.ap,p.amount]);
+      if((p.number!==null||p.empty||p.ap)&&seen.has(k)){note._parcelDuplicates++;continue;}
+      if(p.number!==null||p.empty||p.ap)seen.add(k);
+      rows.push(p);
+    }
+    const active=rows.filter(p=>!p.empty);
+    const selected=active.length?active:[rows[0]||parcelRecord({})];
+    selected.sort((a,b)=>(a.number??Infinity)-(b.number??Infinity)||((parseDateBR(a.due)??Infinity)-(parseDateBR(b.due)??Infinity))||a.ap.localeCompare(b.ap,'pt-BR',{numeric:true}));
+    const counts=new Map();for(const p of active)if(p.number!==null)counts.set(p.number,(counts.get(p.number)||0)+1);
+    const totals=[...new Set(active.map(p=>p.total).filter(v=>v!==null))];
+    const complete=active.length>0&&active.every((p,i)=>p.number===i+1)&&totals.length<=1&&(!totals.length||totals[0]===active.length);
+    // active and selected refer to the same sorted array when it contains financial records.
+    const den=totals.length===1?totals[0]:complete?active.length:null;
+    note._parcelComplete=complete;
+    note._parcelCount=active.filter(p=>p.number!==null&&counts.get(p.number)===1&&totals.length<=1&&(den===null||p.number<=den)).length;
+    note._parcelWarnings=active.filter(p=>p.number===null||counts.get(p.number)>1||totals.length>1||den!==null&&p.number>den).length;
+    note._parcels=selected.map(p=>({...p,conflict:!p.empty&&(p.number===null||counts.get(p.number)>1||totals.length>1||den!==null&&p.number>den),
+      label:p.empty?'—':p.number===null?(p.raw||'?')+' !':`${p.number}${den?'/'+den:''}${counts.get(p.number)>1||totals.length>1||den!==null&&p.number>den?' !':''}`}));
+    delete note._parcelRows;
+  }
+  function consolidate(source, columns) {
+    const grouped = new Map();
+    for (const row of source) {
+      if (!row._nfKey) continue;
+      if (!grouped.has(row._nfKey)) {
+        grouped.set(row._nfKey, {...row, _dates:new Set(), _original:grouped.size,
+          _category:'Verificando...', _verified:false, _firstDates:new Set(), _firstInvalid:false, _cfIds:new Set(), _parcelIds:new Set(), _parcelRows:[], _parcelDuplicates:0, _sourceRowCount:0});
+      }
+      const note = grouped.get(row._nfKey);
+      note._sourceRowCount++;
+      note._parcelRows.push(parcelRecord(row));
+      if (row.dataVencimento) note._dates.add(row.dataVencimento);
+      if(text(row.contratoFornecimentoKey))note._cfIds.add(text(row.contratoFornecimentoKey));
+      if(text(row.valorPagamentoParcela))note._parcelIds.add(text(row.valorPagamentoParcela));
+      if (isFirstParcel(row.valorPagamentoParcela) && text(row.dataVencimento)) {
+        const dateKey = parseDateBR(row.dataVencimento);
+        if (dateKey !== null) note._firstDates.add(dateKey);
+        else note._firstInvalid = true;
+      }
+      for (const {key} of columns) {
+        if (OMIT_COLUMNS.has(key)) continue;
+        const old = text(note[key]);
+        const incoming = text(row[key]);
+        if (!old && incoming) note[key] = incoming;
+        if (MONEY_COLUMNS.has(key) && incoming) {
+          const a = parseMoney(old), b = parseMoney(incoming);
+          // Valor NF não pode ser somado por parcela: usa o valor não zerado mais representativo.
+          if (b !== null && (a === null || Math.abs(b) > Math.abs(a))) note[key] = incoming;
+        }
+      }
+    }
+    return [...grouped.values()].map(note => {
+      note._firstDue = firstDueLabel(note);
+      finishParcels(note);
+      return note;
+    });
+  }
+
+  function categoryFromTitle(description) {
+    const n = normalizeHistoryLabel(description);
+    // Código da natureza no título oficial, não o CFOP (1949 pode ter várias naturezas).
+    const natureCode = n.match(/(?:^|\s)(-?\d+)\s*-\s*nota fiscal\b/)?.[1];
+    if (['27','47','62'].includes(natureCode)) return OTHER;
+    if (natureCode === '28') return 'Despesas';
+    if (/\bnfs[-\s]?e\b|nota fiscal (?:eletronica )?de servicos?/.test(n)) return SERVICE;
+    if (/\bcomodato\b/.test(n)) return OTHER;
+    if (/transferencia|(?:compra|operac(?:ao|oes)) entre lojas/.test(n)) return TRANSFER;
+    if (/\bdespesa\b|\bconsumo\b/.test(n)) return 'Despesas';
+    if (/recebimento de mercadorias|nota fiscal de bonificacao/.test(n)) return 'Mercadorias';
+    return null;
+  }
+
+  function userFromLogs(doc, pattern) {
+    const table = doc.querySelector('table#logs');
+    if (!table) throw new Error('Tabela de ocorrências da NF ausente');
+    const headers = [...table.querySelectorAll('thead th')].map(th => normalizeHistoryLabel(th.textContent));
+    const d = headers.indexOf('data da alteracao'), a = headers.indexOf('alteracao'), u = headers.indexOf('usuario');
+    if ([d,a,u].some(i => i < 0)) throw new Error('Colunas de ocorrências não reconhecidas');
+    let latest = -Infinity, creator = '—';
+    for (const row of table.querySelectorAll('tbody tr')) {
+      const cells = [...row.querySelectorAll(':scope > td')];
+      if (!pattern.test(normalizeHistoryLabel(cells[a]?.textContent))) continue;
+      const stamp = historyTimestamp(cells[d]?.textContent), user = text(cells[u]?.textContent);
+      if (stamp !== null && user && stamp > latest) { latest = stamp; creator = user; }
+    }
+    return creator;
+  }
+
+  async function detailNature(nfKey) {
+    const abort = new AbortController();
+    const timeout = setTimeout(() => abort.abort(), FETCH_TIMEOUT_MS);
+    try {
+      const response = await fetch(noteLink(nfKey), {method:'GET', credentials:'same-origin', cache:'no-store', signal:abort.signal, headers:{Accept:'text/html'}});
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+      const heading = doc.querySelector('#descricaoNotaFiscal');
+      if (!heading) throw new Error('Campo descricaoNotaFiscal ausente');
+      const description = text(heading.textContent).replace(/\s+/g,' ');
+      const category = categoryFromTitle(description);
+      let creator = '—', creatorError = '', confirmer = '—', confirmationError = '';
+      try { creator = userFromLogs(doc, /^nota fiscal criada\.?$/); } catch(e) { creator = 'Indisp.'; creatorError = e.message; }
+      try { confirmer = userFromLogs(doc, /^confirmacao da nota fiscal\.?$/); } catch(e) { confirmer = 'Indisp.'; confirmationError = e.message; }
+      let paymentLinks=null; try{paymentLinks=linkedPaymentOrders(doc,nfKey,'');}catch(_){}
+      return {category:category || UNKNOWN, description, verified:!!category, creator, creatorError, confirmer, confirmationError,paymentLinks};
+    } finally { clearTimeout(timeout); }
+  }
+
+  function applyDetail(note, info) {
+    const code = text(note.cofGrupo).toUpperCase();
+    const group = code === 'A' ? OTHER : code === 'B' ? 'Mercadorias' : /^(O|T)$/.test(code) ? TRANSFER : null;
+    Object.assign(note,{_category:group || info.category, _description:info.description, _verified:!!group || info.verified,
+      _creator:info.creator, _creatorError:info.creatorError, _confirmer:info.confirmer, _confirmationError:info.confirmationError, _detailDone:true,_paymentLinks:info.paymentLinks});
+    if (note._verified) natureCache[note._nfKey] = {category:note._category, description:info.description, at:Date.now(), combo:combo(note)};
+  }
+
+  function combo(note) { return `${text(note.cofGrupo).toUpperCase()}|${text(note.cofNf)}`; }
+
+  function classifyImmediately(note) {
+    const code = text(note.cofGrupo).toUpperCase();
+    const group = code === 'A' ? OTHER : code === 'B' ? 'Mercadorias' : /^(O|T)$/.test(code) ? TRANSFER : null;
+    if (group) {
+      Object.assign(note,{_category:group,_description:`Grupo identificado pelo T.N ${code}`,_verified:true});
+      return true;
+    }
+    const cached = natureCache[note._nfKey];
+    if (cached && cached.combo === combo(note) && Date.now()-cached.at < CACHE_TTL) {
+      Object.assign(note,{_category:cached.category,_description:cached.description,_verified:true});
+      return true;
+    }
+    const mapped = MAPPING.get(combo(note));
+    if (mapped) {
+      Object.assign(note,{_category:mapped,_description:'Classificação presumida pelo T.N + CFOP (amostra)',_verified:false});
+      return true;
+    }
+    return false;
+  }
+
+  // Ordenação realmente numérica, independente da ordem original na Bluesoft.
+  const noteNumberCollator = new Intl.Collator('pt-BR', {numeric:true, sensitivity:'base'});
+  function compareNumber(a, b) {
+    const x = text(a.numero).trim(), y = text(b.numero).trim();
+    const cmp = noteNumberCollator.compare(x, y);
+    return cmp || noteNumberCollator.compare(text(a.lojaKey), text(b.lojaKey))
+      || noteNumberCollator.compare(a._nfKey, b._nfKey);
+  }
+
+  function typeRank(note) {
+    const type = text(note.cofGrupo).toUpperCase();
+    // Dentro de Mercadorias, compras primeiro, bonificações no fim.
+    return type === 'B' ? 1 : 0;
+  }
+
+  function sortNotes(notes) {
+    const ranks = {'Mercadorias':0, [TRANSFER]:1, 'Despesas':2, [SERVICE]:3, [OTHER]:4, [UNKNOWN]:5};
+    notes.sort((a,b) =>
+      ((ranks[a._category] ?? 1) - (ranks[b._category] ?? 1)) ||
+      (a._category === 'Mercadorias' ? typeRank(a) - typeRank(b) : 0) ||
+      compareNumber(a, b)
+    );
+  }
+
+  async function processNotes(notes, progress, generation) {
+    state.classified.clear();
+    let next=0, completed=0, unavailable=0;
+    const started=Date.now();
+    const update=()=>{ if(generation===state.generation) progress(`Conferência: ${completed}/${notes.length} NFs · ${Math.floor((Date.now()-started)/1000)}s`); };
+    const heartbeat=setInterval(update,1000);
+    update();
+    const workers=Array.from({length:Math.min(HISTORY_CONCURRENCY,notes.length)},async()=>{
+      while(next<notes.length && generation===state.generation) {
+        const note=notes[next++];
+        note._creator='—'; note._lastReceber='—'; note._recebidoPor='—'; note._confirmer='—';
+        const known=classifyImmediately(note);
+        const ensureDetail=async()=>{
+          if(note._detailDone)return;
+          const info=await detailNature(note._nfKey);
+          if(generation!==state.generation)return;
+          applyDetail(note,info);
+        };
+        try {
+          if (!known || note._category===SERVICE) {
+            try { await ensureDetail(); }
+            catch(e) {
+              if(generation!==state.generation)return;
+              if(!known) Object.assign(note,{_category:UNKNOWN,_verified:false,_description:`Não catalogada: ${e.message}`});
+              if(note._category===SERVICE) {note._creator='Indisp.';note._creatorError=e.message;}
+            }
+          }
+          if(generation!==state.generation)return;
+          if(note._category!==SERVICE) {
+            try {
+              const h=await fetchHistoryUsers(note._nfKey);
+              if(generation!==state.generation)return;
+              Object.assign(note,{_lastReceber:h.lastReceber,_recebidoPor:h.recebidoPor});
+            } catch(e) {
+              if(generation!==state.generation)return;
+              if(e.code==='NO_HISTORY_TABLE') {
+                try {
+                  await ensureDetail();
+                  if(generation!==state.generation)return;
+                  if(note._category!==SERVICE) {
+                    if(note._confirmationError || note._creatorError) throw new Error(note._confirmationError || note._creatorError);
+                    // Eventos de logs nunca são convertidos em Receber/Recebido.
+                    note._logFallback=true;
+                  }
+                } catch(err) {
+                  if(generation!==state.generation)return;
+                  note._historyError=err.message;
+                }
+              } else { note._historyError=e.message; }
+              if(note._historyError) {note._lastReceber='Indisp.';note._recebidoPor='Indisp.';}
+            }
+          }
+          if(note._category===SERVICE) {note._lastReceber='—';note._recebidoPor='—';}
+          if(note._historyError || (note._category===SERVICE && note._creatorError)) unavailable++;
+          if(generation!==state.generation)return;
+          state.classified.set(note._nfKey,note);completed++;update();schedulePaint();
+        } catch(e) { console.error('[CLN NF]',e); throw e; }
+      }
+    });
+    try {await Promise.all(workers);} finally {clearInterval(heartbeat);}
+    if(generation!==state.generation)throw new Error('Consulta substituída.');
+    try {
+      const valid=Object.entries(natureCache).filter(([,v])=>v && Date.now()-v.at<CACHE_TTL).sort((a,b)=>b[1].at-a[1].at).slice(0,5000);
+      natureCache=Object.fromEntries(valid);sessionStorage.setItem(CACHE_KEY,JSON.stringify(natureCache));
+    } catch(_) {}
+    sortNotes(notes);return unavailable;
+  }
+
+  // Dados financeiros somente de leitura. Cache independente do histórico/natureza.
+  const PAY_CACHE_KEY='cln958:prazos:v1';
+  const PAY_TTL=30*86400000;
+  const payKey=v=>/^[1-9]\d*$/.test(String(v??''));
+  const payClean=v=>String(v??'').replace(/\s+/g,' ').trim();
+  const payNorm=v=>normalizeHistoryLabel(v);
+  // A descrição nativa do pedido inclui espaços em torno das barras; o C.F. não.
+  // Normalizar somente essa formatação, sem modificar dias, ordem ou modalidade.
+  const payTermNorm=v=>payNorm(v).replace(/\s*\/\s*/g,'/');
+  const samePayTerm=(a,b)=>!!payTermNorm(a)&&payTermNorm(a)===payTermNorm(b);
+  let payCache={};
+  try {const x=JSON.parse(localStorage.getItem(PAY_CACHE_KEY)||'{}');if(x&&typeof x==='object'&&!Array.isArray(x))payCache=x;}catch(_){}
+  function savePayCache(){
+    const now=Date.now();
+    payCache=Object.fromEntries(Object.entries(payCache).filter(([k,v])=>/^(cf|ped|nf):[1-9]\d*$/.test(k)&&v?.data&&Number.isFinite(v.at)&&now>=v.at&&now-v.at<PAY_TTL).sort((a,b)=>b[1].at-a[1].at).slice(0,12000));
+    try{localStorage.setItem(PAY_CACHE_KEY,JSON.stringify(payCache));}catch(e){console.warn('[958] Cache de prazos não persistido:',e.message);}
+  }
+  function paymentRun(){return {promises:new Map(),stats:{http:0,bytesLidos:0,cache:0,reuso:0,contratoDireto:0,viaPedido:0,pendentes:0}};}
+  async function payMemo(run,kind,id,load){
+    if(!payKey(id))throw Error('Identificador inválido');
+    const k=kind+':'+id, old=payCache[k];
+    if(old?.data&&Date.now()>=old.at&&Date.now()-old.at<PAY_TTL){run.stats.cache++;return old.data;}
+    if(run.promises.has(k)){run.stats.reuso++;return run.promises.get(k);}
+    const p=Promise.resolve().then(load).then(data=>{payCache[k]={at:Date.now(),data};return data;});
+    run.promises.set(k,p);return p;
+  }
+  function paymentIdentity(doc,k,selector){
+    const ids=[...doc.querySelectorAll(selector)].map(e=>payClean(e.value)).filter(Boolean);
+    return ids.length>0&&ids.every(x=>x===k);
+  }
+  // Extrai apenas atribuições literais, nunca eval, Function ou execução de HTML.
+  function paymentInit(scripts){
+    const candidates=[];
+    for(const s of scripts){
+      const a={};let conflict=false;
+      const re=/^\s*document\.form1\.(REFERENCIA_PRAZO_KEY|QUANTIDADE_DIAS_(?:[1-9]|1[0-2])|PORCENTAGEM_FATURA_(?:[1-9]|1[0-2]))\.value\s*=\s*(['"])([\d.,]*)\2\s*;/gm;
+      // O bloco de inicialização observado contém também os valores do cadastro.
+      if(!/document\.form1\.DIAS_ENTREGA\.value\s*=\s*['"]\d+['"]/.test(s)||!/document\.form1\.STATUS\.value\s*=\s*['"][A-Z]['"]/.test(s))continue;
+      for(const m of s.matchAll(re)){if(Object.hasOwn(a,m[1])&&a[m[1]]!==m[3])conflict=true;a[m[1]]=m[3];}
+      if(!conflict&&Object.keys(a).length)candidates.push(a);
+    }
+    if(candidates.length>1)throw Error('Inicializações de pagamento ambíguas');
+    return candidates[0]||{};
+  }
+  function contractPayment(doc,k){
+    if(!paymentIdentity(doc,k,'[name="CONTRATO_FORNECIMENTO_KEY"],#id-contrato-fornecimento-key')||!new RegExp('\\b'+k+'\\s*$').test(doc.title.trim())||!payNorm(doc.title).includes('contrato de fornecimento'))throw Error('Contrato não confirmado');
+    const init=paymentInit([...doc.querySelectorAll('script:not([src])')].map(s=>s.textContent||''));
+    const f=n=>doc.querySelector('[name="'+n+'"]');
+    const val=n=>{
+      const dom=payClean(f(n)?.value), literal=init[n];
+      if(dom&&literal!==undefined&&dom!==literal&&!(Number.isFinite(Number(dom.replace(',','.')))&&Number(dom.replace(',','.'))===Number(literal.replace(',','.'))))throw Error('Campo conflitante: '+n);
+      return literal===undefined?dom:literal;
+    };
+    const tipo=val('TIPO_PAGAMENTO_KEY'), condicao=val('CONDICAO_PAGAMENTO_KEY'), referencia=val('REFERENCIA_PRAZO_KEY'), ciclo=val('utilizarCicloPagamento'), fixa=val('DATA_VENCIMENTO');
+    if(!tipo||!ciclo)throw Error('Configuração de pagamento ausente');
+    const parcelas=[];
+    for(let i=1;i<=12;i++){
+      const d=val('QUANTIDADE_DIAS_'+i),p=val('PORCENTAGEM_FATURA_'+i);
+      if(!d&&!p)continue;
+      if(!/^\d{1,3}$/.test(d)||!/^\d+(?:[.,]\d+)?$/.test(p)||Number(p.replace(',','.'))<=0)throw Error('Parcela incompleta');
+      parcelas.push({i,dias:Number(d),percentual:Number(p.replace(',','.'))});
+    }
+    let prazo='';
+    if(tipo==='3'&&parseDateBR(fixa))prazo='Fixo '+fixa;
+    else if(tipo==='15')prazo='Livre débito';
+    else if(tipo==='24')prazo='Antecipado';
+    else if(['1','21','22'].includes(tipo)&&['DD','AV','FD','FM','FQ','FS'].includes(condicao)&&['1','2'].includes(referencia)&&parcelas.length&&(tipo!=='1'||parcelas.length===1)&&(tipo!=='21'||parcelas.length>=2)&&Math.abs(parcelas.reduce((s,p)=>s+p.percentual,0)-100)<.02){
+      prazo=condicao==='AV'&&parcelas.every(p=>p.dias===0)?'À vista':parcelas.map(p=>p.dias).join('/')+' '+condicao;
+      if(tipo==='22')prazo='Adiant. '+prazo;
+    }
+    if(!prazo)throw Error('Prazo do contrato incompleto/não reconhecido');
+    return {contratoKey:k,prazo,tipo,condicao,referencia,ciclo,parcelas,fonte:'Contrato atual'};
+  }
+  function linkedPaymentOrders(doc,k,loja){
+    if(!paymentIdentity(doc,k,'input[name="nfKey"],input#nfKey')||!doc.querySelector('#descricaoNotaFiscal'))throw Error('Identidade da NF não confirmada');
+    const lj=payClean(doc.querySelector('input[name="lojaKey"]')?.value);
+    if(loja&&lj!==loja)throw Error('Loja da NF não confirmada');
+    const h=[...doc.querySelectorAll('h1,h2,h3,h4,h5,h6')].map(x=>payNorm(x.textContent)).find(x=>/pedido\(s\) vinculados na nota fiscal\s*\(\d+\)/.test(x));
+    const n=h?Number(h.match(/\((\d+)\)/)[1]):null;
+    const sel=doc.querySelector('select#pedidoKey[name="pedidoKey"]');
+    const opts=sel?[...sel.options].map(o=>({id:payClean(o.value),label:payClean(o.textContent)})):[];
+    const ids=[...new Set(opts.map(o=>o.id).filter(payKey))];
+    if(n===null||n!==ids.length||opts.some(o=>payKey(o.id)&&o.id!==o.label))throw Error('Vínculos de pedido não confirmados');
+    return {nfKey:k,loja:lj,pedidos:ids};
+  }
+  function orderPayment(doc,k){
+    const t=payNorm(doc.title).match(/pedido\s*(?:n[º°o.]?\s*)?(\d+)/)?.[1];
+    const ids=[...doc.querySelectorAll('input[name="pedidoKey"],input#pedidoKey')].map(e=>payClean(e.value)).filter(payKey);
+    if(t!==k||ids.some(x=>x!==k))return null;
+    const c=doc.querySelector('#headerContratoFornecimentoKey'), p=doc.querySelector('#headerDescricaoPrazoCompleta');
+    const esp=[...doc.querySelectorAll('a[onclick]')].find(a=>new RegExp('abrirPedidoCondicaoEspecialPagamento\\(\\s*'+k+'\\s*\\)').test(a.getAttribute('onclick')||''));
+    const contrato=payClean(c?.textContent),prazo=payClean(p?.textContent),especial=payClean(esp?.textContent);
+    if(!payKey(contrato)||!prazo||!especial||!new RegExp('exibirContratoFornecimento\\(\\s*'+contrato+'\\s*\\)').test(c.querySelector('a[onclick]')?.getAttribute('onclick')||''))return null;
+    return {pedidoKey:k,contratoKey:contrato,prazo,especial,semEspecial:payNorm(especial)==='nenhuma selecionada'};
+  }
+  async function payGet(run,path,params,extract,stream=false){
+    const u=new URL(path,location.origin);Object.entries(params).forEach(([k,v])=>u.searchParams.set(k,v));
+    const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),30000);
+    let reader,done=false,bytes=0,html='',next=0;
+    try{
+      run.stats.http++;
+      const r=await fetch(u,{method:'GET',credentials:'same-origin',cache:'no-store',signal:abort.signal,headers:{Accept:'text/html'}});
+      const final=new URL(r.url), normPath=p=>p.replace(/\/{2,}/g,'/');
+      if(!r.ok||final.origin!==u.origin||normPath(final.pathname)!==normPath(u.pathname)||Object.entries(params).some(([k,v])=>final.searchParams.get(k)!==String(v)))throw Error('Resposta HTTP/rota não confirmada');
+      if(!r.body)throw Error('Corpo da resposta indisponível');
+      reader=r.body.getReader();const decoder=new TextDecoder();
+      while(true){
+        const chunk=await reader.read();if(chunk.done){done=true;html+=decoder.decode();break;}
+        bytes+=chunk.value.byteLength;if(bytes>(stream?2:12)*1024*1024)throw Error('Limite de leitura atingido');
+        html+=decoder.decode(chunk.value,{stream:true});
+        if(stream&&html.length>=next&&html.includes('headerDescricaoPrazoCompleta')&&html.includes('headerContratoFornecimentoKey')&&html.includes('abrirPedidoCondicaoEspecialPagamento')){
+          next=html.length+32768;const obj=extract(new DOMParser().parseFromString(html,'text/html'));if(obj)return obj;
+        }
+      }
+      const obj=extract(new DOMParser().parseFromString(html,'text/html'));if(!obj)throw Error('Campos não confirmados');return obj;
+    }finally{if(reader&&!done){try{await reader.cancel();}catch(_){}}abort.abort();clearTimeout(timer);run.stats.bytesLidos+=bytes;}
+  }
+  const readCF=(run,k)=>payMemo(run,'cf',k,()=>payGet(run,'/flex/Fornecimentojsp/contratofornecimentoalterar.jsp',{CONTRATO_FORNECIMENTO_KEY:k,ORIGEM:'PEDIDO'},doc=>contractPayment(doc,k)));
+  const readOrder=(run,k)=>payMemo(run,'ped',k,()=>payGet(run,'/flex/comercial/pedido/obterPedido.action',{pedidoKey:k},doc=>orderPayment(doc,k),true));
+  const readNF=(run,n)=>payMemo(run,'nf',n._nfKey,()=>n._paymentLinks?Promise.resolve(n._paymentLinks):payGet(run,'/flex/comercial/consultaNotaFiscal/visualizar.action',{nfKey:n._nfKey},doc=>linkedPaymentOrders(doc,n._nfKey,payClean(n.lojaKey))));
+  function utcDay(v){const k=parseDateBR(v);if(k===null)return null;const s=String(k);return Date.UTC(+s.slice(0,4),+s.slice(4,6)-1,+s.slice(6,8))/86400000;}
+  function commonPaymentOrders(orders){
+    return orders.length>1&&orders.every(o=>o.semEspecial===true&&payKey(o.contratoKey)&&o.contratoKey===orders[0].contratoKey&&samePayTerm(o.prazo,orders[0].prazo));
+  }
+  function parcelSchedule(n,c,order,pedidos,orders=[]) {
+    const multi=pedidos.length>1;
+    if(multi&&(!commonPaymentOrders(orders)||orders.length!==pedidos.length||new Set(orders.map(o=>o.pedidoKey)).size!==pedidos.length||!pedidos.every(k=>orders.some(o=>o.pedidoKey===k))||c?.contratoKey!==orders[0].contratoKey||c?.tipo!=='1'||n._parcels?.length!==1||!samePayTerm(orders[0].prazo,c.prazo)))return null;
+    if(!c||!['1','21'].includes(c.tipo)||!['DD','FM'].includes(c.condicao)||c.ciclo!=='NAO'||!['1','2'].includes(c.referencia)||order&&(!order.semEspecial||!samePayTerm(order.prazo,c.prazo)))return null;
+    const rows=n._parcels||[], cp=c.parcelas||[];
+    if(!n._parcelComplete||!cp.length||cp.length!==rows.length||c.tipo==='1'&&cp.length!==1||c.tipo==='21'&&cp.length<2||Math.abs(cp.reduce((sum,p)=>sum+p.percentual,0)-100)>=.02)return null;
+    if(cp.some((p,i)=>p.i!==i+1||!Number.isInteger(p.dias)||p.dias<0||!Number.isFinite(p.percentual)||p.percentual<=0)||rows.some((p,i)=>p.number!==i+1||p.conflict||p.empty))return null;
+    return cp;
+  }
+  function parcelLoss(n,p,c,term){
+    const e=utcDay(n.dataEmissao),r=utcDay(n.dataRecebimento),v=utcDay(p.due);
+    if([e,r,v].some(x=>x===null)||r<e)return null;
+    const dias=term.dias,efetivo=v-r;
+    // FM: fim do mês da data-base + dias corridos (regra observada na amostra; estimativa).
+    const anchor=d=>{if(c.condicao==='DD')return d; if(c.condicao!=='FM')return null; const dt=new Date(d*86400000);return Date.UTC(dt.getUTCFullYear(),dt.getUTCMonth()+1,0)/86400000;};
+    const base=anchor(c.referencia==='1'?e:r), baseReceb=anchor(r);
+    if(base===null||baseReceb===null)return null;
+    const esperado=base+dias, esperadoRecebimento=baseReceb+dias;
+    return {perdidos:Math.max(0,esperadoRecebimento-v),efetivo,entrega:r-e,antecipacao:Math.max(0,esperado-v),desvio:v-esperado,esperado,esperadoRecebimento,modalidade:c.condicao};
+  }
+  function applyParcelPayments(n){
+    const p=n._payment||{}, c=p.contrato, schedule=parcelSchedule(n,c,p.ord,p.pedidos||[],p.orders||[]);
+    for(const [i,row] of (n._parcels||[]).entries()){
+      const term=schedule?.[i];
+      row.negociado=term?{...term}:null;
+      row.prazoLabel=term?`${term.dias} ${c.condicao}${p.ref?'–'+p.ref:''}${p.fonte?.startsWith('C.F.')?'*':''}`:(i===0?n._paymentLabel||'Não conf.':'');
+      row.perda=term?parcelLoss(n,row,c,term):null;
+      row.lostLabel=row.perda?'~'+row.perda.perdidos:'—';
+      row.motivo=row.perda?'':term?'Data inválida ou inconsistente':p.motivo||'Parcelas/condições não permitem correspondência segura';
+    }
+    const rows=n._parcels||[], valid=rows.filter(r=>r.perda);
+    // A estatística da NF continua única. Para múltiplas parcelas a perda máxima
+    // não é soma das perdas; perda individual só existe no registro da parcela.
+    p.perda=rows.length===1?rows[0].perda:null;
+    p.perdaMaxima=valid.length===rows.length&&valid.length?Math.max(...valid.map(r=>r.perda.perdidos)):null;
+    p.parcelasCalculadas=valid.length;p.parcelasTotal=n._parcelCount||0;p.estimativa=valid.length>0;
+    if(valid.length===rows.length&&valid.length&&!p.motivo)p.motivo='';
+    else if(valid.length!==rows.length&&!p.motivo)p.motivo='Condição/parcelas não permitem cálculo seguro para todas as linhas';
+    n._lostLabel=rows.length===1?rows[0].lostLabel:'—';
+    return valid.length===rows.length&&valid.length>0;
+  }
+  const isPurchase=n=>n._category==='Mercadorias'&&text(n.cofGrupo).toUpperCase()==='C';
+  async function paymentNote(n,run){
+    if(!isPurchase(n))return;
+    let c=null,ord=null,fonte='',prazo='',motivo='',pedidos=[],contratos=[],orders=[];
+    const cfs=[...(n._cfIds||[])];
+    if(cfs.length===1&&payKey(cfs[0])){
+      try{c=await readCF(run,cfs[0]);prazo=c.prazo;contratos=[c.contratoKey];fonte='C.F. — contrato atual';run.stats.contratoDireto++;}catch(e){motivo=e.message;}
+    }
+    if(!prazo){
+      try{
+        const l=await readNF(run,n);if(l.loja!==payClean(n.lojaKey))throw Error('Loja divergente no cache de vínculos');
+        pedidos=l.pedidos;if(!pedidos.length)throw Error('Sem pedido vinculado');
+        for(const k of pedidos)orders.push(await readOrder(run,k));
+        contratos=[...new Set(orders.map(o=>o.contratoKey))];prazo=[...new Set(orders.map(o=>o.prazo))].join(' | ');fonte='Pedido vinculado';run.stats.viaPedido++;
+        if(orders.length===1||commonPaymentOrders(orders)&&n._parcelComplete&&n._parcels?.length===1){ord=orders[0];try{c=await readCF(run,ord.contratoKey);}catch(e){motivo=e.message;}}
+        else motivo='Mais de um pedido; cálculo de perda não individualizado';
+      }catch(e){motivo=e.message;}
+    }
+    const ref=c&&(!ord||samePayTerm(ord.prazo,c.prazo)&&ord.semEspecial)&&(pedidos.length<=1||commonPaymentOrders(orders))?({'1':'E','2':'R'}[c.referencia]||''):'';
+    n._payment={prazo,fonte,ref,perda:null,contratos,pedidos,contrato:c,ord,orders,motivo,estimativa:false};
+    n._paymentLabel=prazo?prazo+(ref?'–'+ref:'')+(fonte.startsWith('C.F.')?'*':''):'Não conf.';
+    if(!applyParcelPayments(n))run.stats.pendentes++;
+  }
+
+  function getContext() {
+    const form = document.querySelector('#formSearchReport');
+    const field = key => form?.querySelector(`#${key}`)?.value?.trim() || '';
+    const range = (a,b) => [field(a), field(b)].filter(Boolean).join(' até ');
+    return {
+      loja:form?.querySelector('#lojaKey')?.selectedOptions?.[0]?.textContent?.trim() || 'Todas',
+      tipo:form?.querySelector('[name="tipoNota"]')?.selectedOptions?.[0]?.textContent?.trim() || 'Todos',
+      recebimento:range('dataInicialRecebimento','dataFinalRecebimento') || 'Não informado',
+      emissao:range('dataInicialEmissao','dataFinalEmissao'),
+      generated:new Date().toLocaleString('pt-BR')
+    };
+  }
+
+  async function prepareReport(generation) {
+    const snapshot=state.snapshot;
+    if(!snapshot || snapshot.generation!==generation) throw new Error('Clique em Buscar para capturar o JSON original.');
+    const json=snapshot.json;
+    const expected=json.data.length;
+    if(expected>MAX_SOURCE_ROWS)throw new Error(`Resultado com ${expected} linhas. Limite: ${MAX_SOURCE_ROWS}.`);
+    const columns=json.columns.filter(c=>c.visible===true && c.field!=='nfKey').map((c,index)=>({key:c.field,index,label:LABELS[c.field]||c.name||c.field}));
+    const source=json.data.map((r)=>({...r,_nfKey:nfKeyFromItem(r)}));
+    if(source.some(r=>!r._nfKey || !r.numero || !Object.prototype.hasOwnProperty.call(r,'valorTotalNota') || !Object.prototype.hasOwnProperty.call(r,'dataVencimento') || !Object.prototype.hasOwnProperty.call(r,'valorPagamentoParcela')))throw new Error('JSON sem campos obrigatórios; verifique o filtro de dados financeiros.');
+    if(!source.length)throw new Error('Nenhuma nota encontrada nesta consulta.');
+    for(const key of ['numero','valorTotalNota','cofGrupo','cofNf']) if(!columns.some(c=>c.key===key))columns.push({key,label:LABELS[key]||key});
+    setProgress('JSON capturado. Consolidando notas...');
+
+    const notes = consolidate(source, columns);
+    if (!notes.length) throw new Error('Não foi possível identificar as NFs.');
+    if (notes.length > MAX_DISTINCT_NFS) throw new Error(`Limite de ${MAX_DISTINCT_NFS} NFs atingido. Reduza o período.`);
+    state.keysByIndex.clear();
+    for (const row of source) if (Number.isInteger(row._gridIndex)) state.keysByIndex.set(row._gridIndex, row._nfKey);
+    const columnsPrint = columns.filter(c => !OMIT_COLUMNS.has(c.key) && !PRINT_HIDE_COLUMNS.has(c.key));
+    const dueAfter = columnsPrint.findIndex(c => c.key === 'dataRecebimento');
+    const dueBefore = columnsPrint.findIndex(c => c.key === 'valorTotalNota');
+    columnsPrint.splice(dueAfter >= 0 ? dueAfter + 1 : dueBefore >= 0 ? dueBefore : columnsPrint.length,
+      0, {key:'_parcelLabel',label:'Parc.'}, {key:'_parcelDue',label:'Vencimento'}, {key:'_paymentLabel',label:'Prazo Pgto.'}, {key:'_lostLabel',label:'Δ dias'}, {key:'_parcelAmount',label:'Valor parcela'});
+    const report = {
+      notes, columnsPrint, sourceRows:source.length, context:snapshot.context,
+      total:0, generation, createdAt:Date.now()
+    };
+    paintGrid();
+    report.historyUnavailable = await processNotes(notes, setProgress, generation);
+    const run=paymentRun(), purchases=notes.filter(isPurchase);
+    let pi=0,finished=0;
+    setProgress(`Prazos: 0/${purchases.length} compras`);
+    try{await Promise.all(Array.from({length:Math.min(3,purchases.length)},async()=>{
+      while(pi<purchases.length&&generation===state.generation){const n=purchases[pi++];
+        try{await paymentNote(n,run);}catch(e){n._payment={motivo:e.message};n._paymentLabel='Não conf.';n._lostLabel='—';applyParcelPayments(n);run.stats.pendentes++;}
+        finished++;if(generation===state.generation)setProgress(`Prazos: ${finished}/${purchases.length} compras · ${run.stats.http} GET · ${run.stats.cache} cache`);
+      }
+    }));}finally{savePayCache();}
+    if(generation!==state.generation)throw Error('Consulta substituída.');
+    report.paymentStats=run.stats;
+    report.parcelStats=parcelStats(notes);
+    report.total = notes.reduce((sum,n) => sum + (parseMoney(n.valorTotalNota) || 0), 0);
+    report.processingMs = Date.now() - report.createdAt;
+    paintGrid();
+    return report;
+  }
+
+  function setProgress(value, error=false) {
+    state.statusText = value;
+    const el = document.getElementById(`${PREFIX}progress`);
+    if (el) {
+      const visible = (state.queuedPrint && !error && !/Impressão aberta|Abrindo impressão/.test(value))
+        ? `${value} · impressão aguardando` : value;
+      el.textContent = visible;
+      el.title = visible;
+      el.classList.toggle('cln-error', Boolean(error));
+    }
+  }
+
+  function ensureReport(force=false) {
+    if (!force && state.report && state.report.generation === state.generation) return Promise.resolve(state.report);
+    if (state.inflight && state.inflight.generation === state.generation) return state.inflight.promise;
+    const generation = state.generation;
+    state.autoAttemptedGeneration = generation;
+    const work = (async () => {
+      state.building = true;
+      try {
+        const report = await prepareReport(generation);
+        if (generation !== state.generation) throw new Error('Consulta substituída.');
+        state.report = report;
+        setProgress(`Pronto: ${report.notes.length} NFs · natureza, usuários e prazos processados${report.historyUnavailable ? ` · ${report.historyUnavailable} consultas indisponíveis` : ''}.`);
+        return report;
+      } catch (error) {
+        if (generation === state.generation) {
+          setProgress(`Não foi possível concluir: ${error.message}`, true);
+          console.error('[CLN NF]', error);
+        }
+        throw error;
+      } finally {
+        if (generation === state.generation) state.building = false;
+      }
+    })();
+    state.inflight = {generation, promise:work};
+    work.finally(() => {
+      if (state.inflight?.promise === work) state.inflight = null;
+    }).catch(() => {});
+    return work;
+  }
+
+  // Nunca aumenta larguras, nunca acrescenta colunas nem altera o canvas da SlickGrid.
+  // Apenas a célula REAL de vencimento recebe cor. A natureza aparece como dica
+  // ao passar o mouse no link da NF, sem deslocar as demais colunas.
+  function paintGrid() {
+    const columns = getColumns();
+    const dateColIndex = columns.find(c => c.key === 'dataVencimento')?.index;
+    const numberColIndex = columns.find(c => c.key === 'numero')?.index ?? 0;
+    const canvas = document.querySelector('#grid .slick-pane-top.slick-pane-left .grid-canvas-top');
+    if (!canvas) return;
+    const classes = ['cln-date-vencida','cln-date-hoje','cln-date-emdia','cln-date-sem'];
+    for (const row of canvas.querySelectorAll(':scope > .slick-row')) {
+      const cells = [...row.querySelectorAll(':scope > .slick-cell')];
+      // Corrige qualquer marcação deslocada sem modificar geometria da grade.
+      for (let i=0;i<cells.length;i++) {
+        if (i !== dateColIndex) cells[i].classList.remove(...classes);
+      }
+      if (Number.isInteger(dateColIndex) && cells[dateColIndex]) {
+        const cell = cells[dateColIndex];
+        const value = cell.textContent.trim();
+        const status = expiration(value);
+        cell.classList.remove(...classes);
+        if (status.code !== 'sem') cell.classList.add(`cln-date-${status.code}`);
+        cell.title = `${status.label}${value ? ` — ${value}` : ''}`;
+      }
+      const anchor = cells[numberColIndex]?.querySelector('a');
+      if (!anchor) continue;
+      const nfKey = nfKeyFrom(anchor.getAttribute('onclick') || anchor.getAttribute('href'));
+      const note = state.classified.get(nfKey);
+      if (note) {
+        const confidence = note._category===UNKNOWN ? ' (natureza não identificada)' : note._verified ? '' : ' (classificada por T.N + CFOP; sem confirmação individual)';
+        const tip = `Natureza: ${note._category}${confidence}\n${note._description || ''}${note._logFallback ? `\nConfirmação: ${note._confirmer || '—'} · Criação: ${note._creator || '—'}` : ''}${note._historyError ? `\nHistórico: ${note._historyError}` : ''}${note._category===SERVICE && note._creatorError ? `\nOcorrências: ${note._creatorError}` : ''}`;
+        if (anchor.title !== tip) anchor.title = tip;
+      }
+    }
+  }
+
+  function schedulePaint() {
+    if (state.paintTimer) return;
+    state.paintTimer = setTimeout(() => {
+      state.paintTimer = 0;
+      paintGrid();
+    }, 80);
+  }
+
+  function parcelStats(notes) {
+    return notes.reduce((a,n)=>({parcelas:a.parcelas+(n._parcelCount||0),linhas:a.linhas+(n._parcels?.length||1),duplicadas:a.duplicadas+(n._parcelDuplicates||0),alertas:a.alertas+(n._parcelWarnings||0),notasIncompletas:a.notasIncompletas+(!n._parcelComplete&&n._parcels?.some(p=>!p.empty)?1:0)}),{parcelas:0,linhas:0,duplicadas:0,alertas:0,notasIncompletas:0});
+  }
+  function reportStats(report) {
+    const counts = {'Mercadorias':0, 'Despesas':0, [TRANSFER]:0,[SERVICE]:0,[OTHER]:0,[UNKNOWN]:0};
+    for (const note of report.notes) counts[note._category] = (counts[note._category] || 0) + 1;
+    return counts;
+  }
+
+  // Conta as NFs já consolidadas por nfKey, sem novas consultas ao histórico.
+  function printReceberSummary(report) {
+    const counts=new Map(); const pending={missing:0,unavailable:0};
+    const add=(user,index)=>{const arr=counts.get(user)||[0,0,0,0];arr[index]++;counts.set(user,arr);};
+    for(const note of report.notes){
+      const service=note._category===SERVICE;
+      let user=text(service?note._creator:note._lastReceber), index=service?1:0;
+      if(user==='Indisp.' || (service?note._creatorError:note._historyError)) {pending.unavailable++;continue;}
+      if(!service && note._logFallback && (!user || user==='—')) {
+        if(note._confirmer && note._confirmer!=='—') {user=note._confirmer;index=2;}
+        else if(note._creator && note._creator!=='—') {user=note._creator;index=3;}
+      }
+      if(!user || user==='—')pending.missing++;
+      else add(user,index);
+    }
+    const sum=a=>a.reduce((x,y)=>x+y,0);
+    const users=[...counts].sort((a,b)=>sum(b[1])-sum(a[1])||a[0].localeCompare(b[0],'pt-BR'));
+    const cols=[['Últ. Receber',0],['NFS-e criadas',1],['Confirmações',2],['Outras criadas',3]].filter(([,i])=>i<2||users.some(([,a])=>a[i]>0));
+    const span=cols.length+1;
+    const row=(name,a)=>`<tr><td>${htmlSafe(name)}</td>${cols.map(([,i])=>`<td class="cln-summary-qty">${a[i]}</td>`).join('')}<td class="cln-summary-qty">${sum(a)}</td></tr>`;
+    const body=users.filter(([u])=>u.toLowerCase()!=='sistema').map(([u,a])=>row(u,a)).join('');
+    const system=users.filter(([u])=>u.toLowerCase()==='sistema').reduce((acc,[,a])=>acc.map((v,i)=>v+a[i]),[0,0,0,0]);
+    const warning=(label,n)=>n?`<tr class="cln-summary-pending"><td colspan="${span}">${label}</td><td>${n}</td></tr>`:'';
+    return `<table class="cln-report-table cln-receber-summary" style="width:90%"><thead><tr class="cln-table-title"><th colspan="${span+1}">Resumo por usuário — notas distintas</th></tr><tr class="cln-heading"><th>Usuário</th>${cols.map(([name])=>`<th>${name}</th>`).join('')}<th>Total</th></tr></thead><tbody>${body}${sum(system)?row('Sistema (automático)',system):''}${warning('Sem ocorrência identificada',pending.missing)}${warning('Consulta indisponível',pending.unavailable)}</tbody><tfoot><tr><td colspan="${span}">TOTAL GERAL</td><td>${report.notes.length}</td></tr></tfoot></table>`;
+  }
+
+  function classificationCounts(notes) {
+    const out={identified:0,mapped:0,unknown:0};
+    for(const n of notes) {
+      if(n._category===UNKNOWN)out.unknown++;
+      else if(!n._verified)out.mapped++;
+      else out.identified++;
+    }
+    return out;
+  }
+
+  function downloadClassificationDiagnostic() {
+    const report=state.report;
+    if(!report || report.generation!==state.generation) {
+      alert('Aguarde a conferência da busca atual terminar.'); return;
+    }
+    const counts=classificationCounts(report.notes);
+    const byCombo=new Map();
+    const notes=[];
+    for(const n of report.notes) {
+      const key=combo(n);
+      const status=n._category===UNKNOWN?'unknown':n._verified?'identified':'mapped';
+      if(!byCombo.has(key))byCombo.set(key,{combinacao:key,identified:0,mapped:0,unknown:0});
+      byCombo.get(key)[status]++;
+      notes.push({
+        nfKey:n._nfKey,numero:n.numero,loja:n.lojaKey,tn:n.cofGrupo,cfop:n.cofNf,
+        categoria:n._category,estado:status,descricao:n._description||'',
+        erroHistorico:n._historyError||'',erroCriacao:n._category===SERVICE?n._creatorError||'':'',parcelas:n._parcels,parcelasCompletas:n._parcelComplete,duplicadas:n._parcelDuplicates
+      });
+    }
+    const data={versao:'2.3.3',geradoEm:new Date().toISOString(),total:report.notes.length,tempoConferenciaMs:report.processingMs,consultasIndisponiveis:report.historyUnavailable,
+      contagem:counts,combinacoes:[...byCombo.values()],notas:notes,
+      parcelas:report.parcelStats,prazos:report.paymentStats,compras:report.notes.filter(isPurchase).map(n=>({nfKey:n._nfKey,numero:n.numero,loja:n.lojaKey,emissao:n.dataEmissao,recebimento:n.dataRecebimento,vencimento:n._firstDue,cf:[...n._cfIds],pagamento:n._payment,parcelas:n._parcels}))};
+    const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'text/plain;charset=utf-8'}));
+    const a=document.createElement('a');a.href=url;
+    a.download=`Bluesoft_958_Classificacao_${new Date().toISOString().replace(/[:.]/g,'-')}.txt`;
+    document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }
+
+  // Projeção exclusiva da impressão: mantém intactos a busca, os caches e o diagnóstico integral.
+  function selectPrintReport(report, goodsOnly) {
+    if (!goodsOnly) return report;
+    const notes=report.notes.filter(n=>n._category==='Mercadorias');
+    if (!notes.length) throw new Error('Nenhuma NF de Mercadorias nesta busca. Desmarque o filtro de impressão ou altere a busca.');
+    return {...report, notes, goodsOnly:true,
+      sourceRows:notes.reduce((sum,n)=>sum+n._sourceRowCount,0),
+      total:notes.reduce((sum,n)=>sum+(parseMoney(n.valorTotalNota)||0),0),
+      parcelStats:parcelStats(notes),
+      historyUnavailable:notes.filter(n=>n._historyError).length};
+  }
+
+  function printHtml(report) {
+    const c = report.context;
+    const s = reportStats(report);
+    const ps=report.parcelStats||parcelStats(report.notes);
+    const header = `<header class="cln-report-title">
+      <h2>Consulta de notas fiscais recebidas${report.goodsOnly?' — Somente Mercadorias':''}</h2>
+      <div class="cln-report-info"><b>Loja:</b> ${htmlSafe(c.loja)} &nbsp; <b>Tipo do filtro:</b> ${htmlSafe(c.tipo)} &nbsp; <b>Recebimento:</b> ${htmlSafe(c.recebimento)}${c.emissao ? ` &nbsp; <b>Emissão:</b> ${htmlSafe(c.emissao)}` : ''}</div>
+      <div class="cln-report-info"><b>${report.notes.length} notas fiscais</b> · ${ps.parcelas} parcelas identificadas · ${report.sourceRows} linhas de origem · <b>Total NF: ${currency.format(report.total)}</b> · ${htmlSafe(c.generated)}</div>
+      <div class="cln-report-counts"><b>Mercadorias:</b> ${s.Mercadorias}${report.goodsOnly?' · Somente compras e bonificações do grupo Mercadorias':` · <b>Transferências entre lojas:</b> ${s[TRANSFER]} · <b>Despesas:</b> ${s.Despesas} · <b>NFS-e:</b> ${s[SERVICE]} · <b>Outras operações:</b> ${s[OTHER]}${s[UNKNOWN] ? ` · <b>Natureza não identificada:</b> ${s[UNKNOWN]}` : ''}`}</div>
+    </header>`;
+
+    // Colunas calculadas somente na impressão: não se mexe na estrutura da SlickGrid.
+    const columns = [
+      ...report.columnsPrint,
+      {key:'_lastReceber', label:'Últ. Receber'},
+      {key:'_recebidoPor', label:'Recebido / Criado / Confirmado por'}
+    ];
+    const num = columns.length;
+    // A4 vertical: prioridade para fornecedor, datas e logins.
+    const portraitWeights = {
+      numero:7, lojaKey:3.5, nomeAbreviadoPessoa:20,
+      cpfCnpj:10.3, dataEmissao:7.1, dataRecebimento:7.1, _parcelLabel:4.8, _parcelDue:8.5, _paymentLabel:7.3, _lostLabel:3.6, descontoFinanceiro:7.8,
+      valorTotalNota:10, _parcelAmount:10, _lastReceber:10, _recebidoPor:10, apKey:7
+    };
+    const totalWeight = columns.reduce((sum,col) => sum + (portraitWeights[col.key] || 6), 0);
+    const colgroup = `<colgroup>${columns.map(col =>
+      `<col style="width:${((portraitWeights[col.key] || 6) * 100 / totalWeight).toFixed(3)}%">`
+    ).join('')}</colgroup>`;
+    const headings = columns.map(col => `<th>${col.key==='_paymentLabel'?'Prazo<br>Pgto.':col.key==='_lostLabel'?'Δ':col.key==='dataRecebimento'?'Receb.':col.key==='dataEmissao'?'Emissão':col.key==='descontoFinanceiro'?'Desc.<br>Finan.':col.key==='_parcelAmount'?'Valor<br>parcela':htmlSafe(col.label)}</th>`).join('');
+    const parcelRow=(note,p,index)=>`<tr class="${index?'cln-parcel-cont':'cln-parcel-first'}">${columns.map(col=>{
+      const key=col.key;
+      if(key==='_parcelLabel')return `<td class="cln-pay${p.conflict?' cln-loss':''}" title="${p.conflict?'Numeração ausente ou conflitante; conferir na origem':''}">${htmlSafe(p.label)}</td>`;
+      if(key==='_parcelDue')return `<td class="cln-print-due cln-date-${expiration(p.due).code}">${htmlSafe(p.due||'—')}</td>`;
+      if(key==='_parcelAmount')return `<td class="cln-money">${htmlSafe(p.amount===null?'—':currency.format(p.amount))}</td>`;
+      if(key==='apKey')return `<td>${htmlSafe(p.ap||'—')}</td>`;
+      if(key==='_paymentLabel'||key==='_lostLabel'){
+        if(!isPurchase(note))return '<td></td>';
+        const pay=note._payment||{}, loss=p.perda, title=htmlSafe([pay.fonte,pay.prazo,pay.ref==='E'?'Referência do contrato atual: emissão':pay.ref==='R'?'Referência do contrato atual: recebimento':'',pay.contratos?.join(', '),pay.pedidos?.join(', '),loss?`Prazo efetivo: ${loss.efetivo} d; emissão até recebimento: ${loss.entrega} d; antecipação teórica: ${loss.antecipacao} d`:p.motivo].filter(Boolean).join(' | '));
+        return `<td class="cln-pay ${key==='_lostLabel'?'cln-delta':''} ${key==='_lostLabel'&&loss&&loss.perdidos>0?'cln-loss':''}" title="${title}">${htmlSafe(key==='_paymentLabel'?(p.prazoLabel||''):(p.lostLabel||'—'))}</td>`;
+      }
+      if(index)return key==='numero'?`<td class="cln-cont-marker" title="Continuação da NF ${htmlSafe(text(note.numero))}">↳</td>`:'<td></td>';
+      let value=text(note[key])||'—';
+      if(key==='_recebidoPor'&&note._category===SERVICE)value=note._creator==='—'||note._creator==='Indisp.'?note._creator:`${note._creator} (criação)`;
+      else if(key==='_recebidoPor'&&note._logFallback){
+        if(note._confirmer&&note._confirmer!=='—')value=`${note._confirmer} (conf.)`;
+        else if(note._creator&&note._creator!=='—')value=`${note._creator} (criação)`;
+      }
+      if(key==='numero'&&note._category===UNKNOWN)value+=' ?';
+      else if(key==='numero'&&!note._verified)value+=' *';
+      if(key==='cofGrupo'){const code=text(value).toUpperCase();value=({C:'C',B:'B',T:'T',O:'T'})[code]||typeName(value);}
+      if(MONEY_COLUMNS.has(key))value=money(value);
+      const cssClass=[MONEY_COLUMNS.has(key)?'cln-money':'',key==='_lastReceber'||key==='_recebidoPor'?'cln-user':'',key==='cpfCnpj'?'cln-document':key==='dataEmissao'||key==='dataRecebimento'?'cln-date-compact':''].filter(Boolean).join(' ');
+      return `<td class="${cssClass}">${htmlSafe(value)}</td>`;
+    }).join('')}</tr>`;
+    const noteBlock=(note,heading='')=>({html:heading+(note._parcels||[]).map((p,i)=>parcelRow(note,p,i)).join('')});
+    const makeTable=(title,notes,renderBody)=>{
+      const subtotal=notes.reduce((sum,n)=>sum+(parseMoney(n.valorTotalNota)||0),0);
+      const count=parcelStats(notes).parcelas;
+      const blocks=notes.length?renderBody(notes):[{html:`<tr><td colspan="${num}" class="cln-empty">Nenhuma nota neste grupo</td></tr>`}];
+      return `<h3 class="cln-group-title">${htmlSafe(title)} · ${notes.length} NF(s)</h3>
+      <table class="cln-report-table">${colgroup}<thead><tr class="cln-heading">${headings}</tr></thead>
+      ${blocks.map((b,i)=>`<tbody class="cln-nf-block${i===blocks.length-1?' cln-group-end':''}">${b.html}${i===blocks.length-1?`<tr class="cln-subtotal"><td colspan="${num}">SUBTOTAL ${htmlSafe(title.toUpperCase())} — ${notes.length} NF(s) · ${count} parcela(s) identificada(s) · ${currency.format(subtotal)}</td></tr>`:''}</tbody>`).join('')}</table>`;
+    };
+    const goods = report.notes.filter(n => n._category === 'Mercadorias');
+    const purchases = goods.filter(n => text(n.cofGrupo).toUpperCase() !== 'B').sort(compareNumber);
+    const bonuses = goods.filter(n => text(n.cofGrupo).toUpperCase() === 'B').sort(compareNumber);
+    const goodsBody=()=>[
+      ...purchases.map((n,i)=>noteBlock(n,i===0?`<tr class="cln-subgroup"><td colspan="${num}">Compras · ${purchases.length} NF(s)</td></tr>`:'')),
+      ...bonuses.map((n,i)=>noteBlock(n,i===0?`<tr class="cln-subgroup"><td colspan="${num}">Bonificações · ${bonuses.length} NF(s)</td></tr>`:''))
+    ];
+    const transfers = report.notes.filter(n => n._category === TRANSFER).sort(compareNumber);
+    const expenses = report.notes.filter(n => n._category === 'Despesas').sort(compareNumber);
+
+    return `${header}
+      ${makeTable('Mercadorias', goods, goodsBody)}
+      ${report.goodsOnly?'':`${makeTable('Transferências entre lojas', transfers, ns => ns.map(n=>noteBlock(n)))}
+      ${makeTable('Despesas', expenses, ns => ns.map(n=>noteBlock(n)))}
+      ${makeTable('NFS-e — Notas fiscais de serviços', report.notes.filter(n=>n._category===SERVICE).sort(compareNumber), ns=>ns.map(n=>noteBlock(n)))}
+      ${makeTable(OTHER, report.notes.filter(n=>n._category===OTHER).sort(compareNumber), ns=>ns.map(n=>noteBlock(n)))}
+      ${report.notes.some(n=>n._category===UNKNOWN)?makeTable(UNKNOWN,report.notes.filter(n=>n._category===UNKNOWN).sort(compareNumber),ns=>ns.map(n=>noteBlock(n))):''}`}
+      <section class="cln-final-summary"><div class="cln-total-general">TOTAL GERAL — ${report.notes.length} NF(s) · ${ps.parcelas} parcela(s) identificada(s) · ${currency.format(report.total)}</div>
+      <p class="cln-print-note">NF e valores totais contabilizados uma vez por nfKey; ↳ = continuação da mesma NF. Parcelas numeradas são ordenadas e o denominador usa o total informado ou observado na consulta. ! = numeração ausente/conflitante, excluída da contagem quando ambígua; — = sem informação ou cálculo não aplicável. ${ps.alertas?`${ps.alertas} linha(s) com alerta de identificação. `:''}${ps.notasIncompletas?`${ps.notasIncompletas} NF(s) com sequência incompleta/ambígua. `:''}${ps.duplicadas?`${ps.duplicadas} linha(s) financeira(s) idêntica(s) consolidadas. `:''}* no Nº NF = natureza presumida; ? = natureza não identificada. Criação e confirmação não são liberações. Vencimento: vermelho = passado, amarelo = hoje, verde = futuro (não indica pagamento). Indisp. = histórico indisponível.</p>
+      <p class="cln-print-note"><b>Legenda de prazos:</b> DD = da data; FM = fora mês; FQ = fora quinzena; FD = fora dezena; FS = fora semana; AV = à vista; E = emissão; R = recebimento (referência do contrato atual); * no prazo = C.F. da grade/contrato atual sem conferência individual do pedido; Δ = dias de prazo perdidos por parcela: diferença positiva entre vencimento teórico pela data de recebimento e vencimento real. DD = recebimento + dias; FM = fim do mês do recebimento + dias (regra estimada); ~ indica estimativa. Parcelamentos só calculados quando a sequência completa coincide com o contrato; condições históricas/especiais podem alterar a comparação. Não somar perdas entre parcelas. — = não confirmado/não aplicável.</p>
+      ${printReceberSummary(report)}</section>`;
+  }
+
+  function printStyles() {
+    return `
+      @page{size:A4 portrait;margin:5mm}
+      *{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+      body{font-family:Arial,Helvetica,sans-serif;color:#233342;margin:0;font-size:8px}
+      .cln-report-title{margin:0 0 7px}
+      .cln-report-title h2{font-size:13px;text-align:center;margin:0 0 6px;font-weight:700}
+      .cln-report-info,.cln-report-counts{text-align:left;font-size:9px;margin:2px 0;line-height:1.25}
+      .cln-report-counts{margin-top:4px}
+      .cln-report-table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:6.8px;line-height:1.08;margin:0 0 7px}
+      .cln-report-table th,.cln-report-table td{padding:2px 1.5px;border:1px solid #bcc8d3;overflow-wrap:anywhere;vertical-align:middle}
+      .cln-report-table .cln-heading th{font-weight:700;background:#e4edf6;text-align:left}
+      .cln-report-table .cln-table-title th{font-size:9px;font-weight:700;background:#bcd3e7;text-align:left;padding:4px 3px;border-top:2px solid #526d89}
+      .cln-report-table .cln-subgroup td{background:#ecf2f9;font-weight:700;padding:3px 3px}
+      .cln-report-table .cln-money{text-align:right;white-space:nowrap;letter-spacing:-.1px}
+      .cln-report-table .cln-pay{text-align:center;overflow-wrap:anywhere}
+      .cln-report-table .cln-document{white-space:nowrap;overflow-wrap:normal;word-break:normal;font-size:6.5px;letter-spacing:-.05px;font-variant-numeric:tabular-nums}
+      .cln-report-table .cln-date-compact{white-space:nowrap;overflow-wrap:normal;word-break:normal;text-align:center;font-size:6.5px;letter-spacing:-.1px}
+      .cln-report-table .cln-delta{white-space:nowrap;overflow-wrap:normal;padding-left:.5px;padding-right:.5px}
+      .cln-report-table .cln-loss{color:#8e1616;font-weight:700}
+      .cln-report-table .cln-print-due{text-align:center;white-space:nowrap}
+      .cln-report-table .cln-date-vencida{background:#ffd7d7;color:#8e1616;font-weight:700}
+      .cln-report-table .cln-date-hoje{background:#fff0ad;color:#765000;font-weight:700}
+      .cln-report-table .cln-date-emdia{background:#d9f2dc;color:#185c2c}
+      .cln-report-table .cln-date-sem{background:#eee;color:#666}
+      .cln-report-table .cln-user{overflow-wrap:anywhere;font-size:6.8px;letter-spacing:-.15px}
+      .cln-report-table .cln-empty{text-align:center;color:#6b7785;padding:6px}
+      .cln-group-title{font-size:9px;font-weight:700;background:#bcd3e7;text-align:left;padding:4px 3px;border:1px solid #bcc8d3;border-top:2px solid #526d89;margin:0;break-after:avoid;page-break-after:avoid}
+      .cln-report-table .cln-subtotal td,.cln-report-table tfoot td{background:#e6eff7;font-size:8px;font-weight:700;text-align:right;padding:3px}
+      .cln-report-table thead{display:table-header-group}
+      .cln-report-table tfoot{display:table-row-group}
+      .cln-report-table tr{break-inside:avoid;page-break-inside:avoid}
+      .cln-report-table .cln-subgroup{break-after:avoid;page-break-after:avoid}
+      .cln-report-table .cln-nf-block{break-inside:avoid;page-break-inside:avoid}
+      .cln-report-table .cln-parcel-cont td:not(.cln-print-due){background:#f6f8fa}
+      .cln-report-table .cln-cont-marker{color:#687886;text-align:center}
+      .cln-report-table .cln-group-end{break-inside:avoid;page-break-inside:avoid}
+      .cln-final-summary{break-inside:avoid;page-break-inside:avoid}
+      .cln-receber-summary thead{display:table-row-group}
+      .cln-total-general{font-size:10px;font-weight:700;text-align:right;background:#d5e5f3;border:1px solid #9aafc3;padding:6px;margin:2px 0 0}
+      .cln-print-note{font-size:7px;color:#5b6b78;margin:5px 0 0}
+      .cln-receber-summary{width:60%;margin:9px 0 0;font-size:8px;line-height:1.25}
+      .cln-receber-summary th,.cln-receber-summary td{padding:3px 4px}
+      .cln-receber-summary .cln-summary-qty{text-align:right}
+      .cln-receber-summary tfoot td:first-child{text-align:left}
+      .cln-receber-summary .cln-summary-pending td{color:#5b6b78;background:#f2f5f8}
+      .cln-receber-summary tfoot tr:last-child td{background:#d5e5f3}
+    `;
+  }
+
+  function printReport(report) {
+    const frame = document.createElement('iframe');
+    frame.style.cssText = 'position:fixed;left:-10000px;top:-10000px;width:1px;height:1px;border:0';
+    document.body.appendChild(frame);
+    const doc = frame.contentDocument;
+    if (!doc) {frame.remove(); throw new Error('Não foi possível abrir o documento de impressão.');}
+    doc.open();
+    doc.write(`<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>NF Recebidas — Consolidado</title><style>${printStyles()}</style></head><body>${printHtml(report)}</body></html>`);
+    doc.close();
+    let cleaned = false;
+    const cleanup = () => {if (cleaned) return; cleaned=true; setTimeout(() => frame.remove(),300);};
+    frame.contentWindow.addEventListener('afterprint', cleanup, {once:true});
+    setTimeout(cleanup, 90000);
+    setTimeout(() => {
+      try {frame.contentWindow.focus(); frame.contentWindow.print();}
+      catch (err) {cleanup(); setProgress(`Não foi possível imprimir: ${err.message}`, true);}
+    }, 220);
+  }
+
+  async function waitForAutoReport() {
+    // A impressão NÃO dispara a primeira consulta se a Bluesoft ainda está carregando.
+    // Ela aguarda a classificação automática já iniciada pelo monitor da grade.
+    const started = Date.now();
+    while (Date.now() - started < 45000) {
+      if (state.report && state.report.generation === state.generation) return state.report;
+      if (state.inflight && state.inflight.generation === state.generation) return state.inflight.promise;
+      checkAutoRead();
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    throw new Error('A consulta da Bluesoft não ficou pronta em 45 segundos. Clique em Buscar novamente.');
+  }
+
+  async function showOnTable() {
+    try {
+      if (state.searchPending) {
+        setProgress('Aguardando a Bluesoft concluir a busca para iniciar a classificação...');
+        return;
+      }
+      await (state.report ? Promise.resolve(state.report) : ensureReport());
+      paintGrid();
+    } catch (error) {
+      alert(`Relatório Bluesoft: ${error.message}`);
+    }
+  }
+
+  async function onPrint() {
+    const btn = document.getElementById(`${PREFIX}print`);
+    if (btn?.disabled) return;
+    if(!state.snapshot && !state.searchPending){setProgress('Clique em Buscar primeiro.',true);return;}
+    if (btn) {
+      btn.disabled = true;
+      btn.dataset.previousText = btn.innerHTML;
+      btn.innerHTML = '<i class="fa fa-clock-o"></i> Preparando impressão...';
+    }
+    state.queuedPrint = true;
+    const goodsOnly = state.printGoodsOnly;
+    const printGeneration=state.generation;
+    try {
+      setProgress(state.inflight ? 'Conferindo natureza e usuários das notas...' : 'Aguardando carregar e conferir as notas...');
+      const report = await waitForAutoReport();
+      if(report.generation!==printGeneration)throw new Error("A busca foi substituída; clique em imprimir novamente.");
+      state.queuedPrint = false;
+      setProgress('Natureza, históricos e prazos concluídos. Abrindo impressão...');
+      printReport(selectPrintReport(report, goodsOnly));
+    } catch (error) {
+      setProgress(`Não foi possível imprimir: ${error.message}`, true);
+      alert(`Não foi possível imprimir: ${error.message}`);
+    } finally {
+      state.queuedPrint = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.innerHTML = btn.dataset.previousText || '<i class="fa fa-print"></i> Imprimir relatório';
+      }
+    }
+  }
+
+  function installStyles() {
+    if (document.getElementById(`${PREFIX}styles`)) return;
+    const style = document.createElement('style');
+    style.id = `${PREFIX}styles`;
+    style.textContent = `
+      #cln-nf-tools{display:inline-flex;gap:6px;margin-right:8px;vertical-align:middle;align-items:center}
+      #cln-nf-tools button{font-weight:700}
+      #cln-nf-goods-label{display:inline-flex;align-items:center;gap:5px;margin:0;padding:4px 7px;border:1px solid #c7d5df;border-radius:3px;white-space:nowrap;font-size:12px;font-weight:600;cursor:pointer}
+      #cln-nf-goods-only{margin:0;cursor:pointer}
+      #cln-nf-progress{font-size:11px;color:#236184;max-width:290px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-block}
+      #cln-nf-progress.cln-error{color:#af2828;font-weight:700}
+      #grid .slick-cell.cln-date-vencida{background-color:#ffd7d7!important;color:#8e1616!important;font-weight:700!important;box-shadow:inset 0 0 0 1px #eaa!important}
+      #grid .slick-cell.cln-date-hoje{background-color:#fff0ad!important;color:#765000!important;font-weight:700!important;box-shadow:inset 0 0 0 1px #e2cf70!important}
+      #grid .slick-cell.cln-date-emdia{background-color:#d9f2dc!important;color:#185c2c!important;box-shadow:inset 0 0 0 1px #b8ddc2!important}
+    `;
+    document.head.appendChild(style);
+  }
+
+  function install() {
+    const footer = document.querySelector('#formSearchReport .panel-footer .pull-right');
+    if (!footer || document.getElementById(`${PREFIX}tools`)) return;
+    installStyles();
+    const controls = document.createElement('span');
+    controls.id = `${PREFIX}tools`;
+    controls.innerHTML = `
+      <button type="button" class="btn btn-info" id="cln-nf-show"><i class="fa fa-calendar-check-o"></i> Conferência na tabela</button>
+      <button type="button" class="btn btn-default" id="cln-nf-print"><i class="fa fa-print"></i> Imprimir relatório</button>
+      <label id="cln-nf-goods-label" title="Somente na impressão: inclui compras e bonificações do grupo Mercadorias. Totais e resumo seguem o filtro."><input type="checkbox" id="cln-nf-goods-only"${state.printGoodsOnly?' checked':''}> Apenas Mercadorias</label>
+      <button type="button" class="btn btn-default" id="cln-nf-diagnostic" title="Baixar diagnóstico de classificação TXT (sem novas consultas)"><i class="fa fa-download"></i> Diagnóstico</button>
+      <button type="button" class="btn btn-default" id="cln-nf-refresh-pay" title="Limpa o cache de prazos de 30 dias e reconfere o resultado atual"><i class="fa fa-refresh"></i> Atualizar prazos</button>
+      <span id="cln-nf-progress" aria-live="polite" title=""></span>`;
+    footer.insertBefore(controls, footer.querySelector('#btn-exportar') || null);
+    controls.querySelector('#cln-nf-show').onclick = showOnTable;
+    controls.querySelector('#cln-nf-print').onclick = onPrint;
+    controls.querySelector('#cln-nf-goods-only').onchange = e=>{state.printGoodsOnly=e.target.checked;};
+    controls.querySelector('#cln-nf-diagnostic').onclick = downloadClassificationDiagnostic;
+    controls.querySelector('#cln-nf-refresh-pay').onclick = async()=>{
+      if(state.building||state.searchPending||state.queuedPrint||state.inflight){alert('Aguarde a consulta atual terminar.');return;}
+      if(!state.snapshot){alert('Clique em Buscar primeiro.');return;}
+      payCache={};try{localStorage.removeItem(PAY_CACHE_KEY);}catch(_){}
+      state.report=null;try{await ensureReport(true);}catch(e){alert(e.message);}
+    };
+    setProgress('Clique em Buscar para capturar o JSON.');
+  }
+
+  // Monitora a chegada tardia da grade (o carregamento AJAX pode demorar).
+  // Na v1.3 havia apenas uma tentativa após 850ms: se o grid ainda não existia,
+  // a natureza só começava quando o usuário clicava para imprimir.
+  function checkAutoRead() {
+    install();
+    if(!state.snapshot || state.snapshot.generation!==state.generation || state.searchPending) return;
+    if(state.report?.generation===state.generation || state.inflight?.generation===state.generation || state.autoAttemptedGeneration===state.generation)return;
+    if(!state.snapshot.json.data.length){state.autoAttemptedGeneration=state.generation;setProgress('Nenhuma nota encontrada.');return;}
+    ensureReport().catch(()=>{});
+  }
+
+  function scheduleAutoRead(delay=600) {
+    clearTimeout(state.refreshTimer);
+    state.refreshTimer = setTimeout(() => {
+      state.refreshTimer = 0;
+      checkAutoRead();
+    }, delay);
+  }
+
+  function newSearch() {
+    state.generation++;
+    state.report = null;
+    state.snapshot = null;
+    state.activeRequest = null;
+    state.classified.clear();
+    state.keysByIndex.clear();
+    state.autoAttemptedGeneration = -1;
+    state.searchPending = true;
+    state.searchStartedAt = Date.now();
+    state.searchLastSignalAt = 0;
+    state.searchChangedAt = 0;
+    state.searchAjaxFinished = false;
+    state.searchOldGrid = document.querySelector('#grid');
+    state.searchOldPager = document.querySelector('#pager .slick-pager-status')?.textContent || '';
+    state.searchOldFirstRow = document.querySelector('#grid .slick-pane-top.slick-pane-left .grid-canvas-top .slick-row');
+    setProgress('Buscando notas na Bluesoft. A classificação começará automaticamente...');
+  }
+
+  function installListeners() {
+    if (state.initiated) return;
+    state.initiated = true;
+    document.addEventListener('click', event => {
+      if (event.target?.closest?.('#formSearchReport #btnSubmit')) newSearch();
+    }, true);
+    document.addEventListener('submit', event => {
+      if (event.target?.id === 'formSearchReport') newSearch();
+    }, true);
+
+    try {
+      const jq=window.jQuery||window.$;
+      const isReport=settings=>{
+        const url=new URL(settings.url,location.href);
+        if(url.origin!==location.origin || !url.pathname.endsWith('/NotaFiscalRecebidaReport.report') || String(settings.type||settings.method).toUpperCase()!=='POST')return false;
+        const data=typeof settings.data==='string'?new URLSearchParams(settings.data):null;
+        return !data || !data.has('reportFormat') || data.get('reportFormat')==='json';
+      };
+      jq(document).on('ajaxSend.cln958v2',(event,xhr,settings)=>{
+        if(!isReport(settings))return;
+        if(!state.searchPending || state.activeRequest)newSearch();
+        state.activeRequest=xhr;
+        requests.set(xhr,{generation:state.generation,context:getContext()});
+      }).on('ajaxComplete.cln958v2',(event,xhr,settings)=>{
+        if(!isReport(settings))return;
+        const req=requests.get(xhr);
+        if(!req || req.generation!==state.generation || state.activeRequest!==xhr)return;
+        state.searchPending=false;state.activeRequest=null;
+        try {
+          if(xhr.status!==200)throw new Error(`HTTP ${xhr.status}`);
+          const json=xhr.responseJSON||JSON.parse(xhr.responseText);
+          if(!Array.isArray(json.data)||!Array.isArray(json.columns))throw new Error('Estrutura JSON não reconhecida');
+          state.snapshot={...req,json};
+          checkAutoRead();
+        }catch(e){setProgress(`Não foi possível capturar o JSON: ${e.message}. Clique em Buscar.`,true);}
+      });
+    }catch(e){setProgress('Monitor JSON não instalado; recarregue a tela.',true);console.error(e);}
+
+
+    const observer = new MutationObserver(mutations => {
+      const relevant = mutations.some(m => {
+        const node = m.target?.nodeType === 1 ? m.target : m.target?.parentElement;
+        return Boolean(node?.closest?.('#grid, #pager, #reportBody') || node?.matches?.('#grid, #pager, #reportBody') ||
+          [...m.addedNodes].some(n => n.nodeType === 1 && n.matches?.('#grid, #pager, #reportBody')));
+      });
+
+      if (!document.getElementById(`${PREFIX}tools`)) install();
+      if (relevant) {
+        schedulePaint();
+        if (state.autoAttemptedGeneration !== state.generation && !state.inflight) scheduleAutoRead(750);
+      }
+    });
+    observer.observe(document.documentElement, {childList:true, subtree:true, characterData:true});
+
+    // Segurança: o polling cobre a primeira abertura, páginas já com dados,
+    // resultados que chegam depois do timer e mudanças que não recriam nós DOM.
+    state.watchdog = setInterval(checkAutoRead, 850);
+  }
+
+  function start() {
+    install();
+    installListeners();
+    checkAutoRead();
+    console.info('[CLN NF] v2.3.3 ativa. JSON original, NFS-e, ocorrências por fluxo e impressão A4 retrato.');
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, {once:true});
+  else start();
+})();

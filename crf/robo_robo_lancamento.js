@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Robô Lançador de Notas — Bluesoft
 // @namespace    https://erp.bluesoft.com.br/
-// @version      0.5.29
-// @description  Memória NF de verificadas grava somente divergências definitivas; recebimentos e falhas técnicas não entram. Preserva memórias existentes e JSON.
+// @version      0.5.33
+// @description  CRF: catálogo dinâmico, compradores ignorados persistentes e cache SEFAZ; preserva fluxo e memórias.
 // @author       Elias + ChatGPT
 // @match        https://erp.bluesoft.com.br/*
 // @run-at       document-start
@@ -11,7 +11,7 @@
 // @require      https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js
 // @grant        none
 // ==/UserScript==
-// Robo_Lancador/Bluesoft_Robo_Lancador_v0.5.29.user.js
+// Robo_Lancador/Bluesoft_Robo_Lancador_v0.5.33.user.js
 
 (function () {
   'use strict';
@@ -56,7 +56,7 @@
     distanciaInferior: 72,
   };
 
-  const VERSAO = '0.5.29';
+  const VERSAO = '0.5.33';
   const URL_CONSULTA = '/flex/operacao/consultaErrosImportacaoNfe/index.action';
   const URL_RECEBIMENTO = '/flex/comercial/recebimentoMercadorias/prosseguirComRecebimento.action';
   const URL_DIVERGENCIA_FINANCEIRA = '/flex/erp-app/areas/operacao/recebimento/divergencia-financeira/divergencia-financeira.index.jsp';
@@ -84,10 +84,34 @@
   // COMPRADORES + DIVERGÊNCIAS PARA WHATSAPP (local, sem escrita no Firebase).
   const CHAVE_CATALOGO_COMPRADORES = 'bs.roboLancadorNotas.compradoresCatalogo.v1';
   const CHAVE_SELECAO_COMPRADORES = 'bs.roboLancadorNotas.compradoresSelecionados.v1';
+  const CHAVE_IGNORADOS_COMPRADORES = 'crf:robo:compradoresIgnorados:v1';
+  const CHAVE_SETORES_CRF = 'crf:compradores:setores:v1';
+  const CHAVE_SEFAZ_CRF = 'cln:sefaz-independente:resultados:v1';
+  const TTL_SETORES_CRF = 3600000;
+  const TTL_SEFAZ_CRF = 365 * 24 * 3600000;
+  const IGNORADOS_PADRAO_CRF = ['REGINALDO S MARTINS'];
   const CHAVE_RELATORIO_DIVERGENCIAS_LEGADO = 'bs.roboLancadorNotas.divergencias.v1';
   const CHAVE_RELATORIO_DIVERGENCIAS = 'bs.roboLancadorNotas.divergencias.v2';
   const TIPOS_DIVERGENCIA = Object.freeze({
     valor: 'Valor divergente',
+    valor_bruto: 'Valor bruto divergente',
+    preco_unitario: 'Preço unitário divergente',
+    sem_saldo: 'Produtos sem saldo',
+    saldo_insuficiente: 'Saldo insuficiente',
+    sem_pedido_bonificacao: 'Produtos sem pedido de bonificação',
+    regra_icms: 'Regra fiscal ICMS divergente',
+    regra_st: 'Regra fiscal ST divergente',
+    desconto_total: 'Desconto divergente',
+    valor_ipi: 'IPI divergente',
+    despesas_tributadas: 'Despesas tributadas divergentes',
+    despesas_nao_tributadas: 'Despesas não tributadas divergentes',
+    frete: 'Frete divergente',
+    frete_adicional: 'Frete adicional divergente',
+    icms_st_antecipado: 'ICMS-ST divergente',
+    fcp_st_antecipado: 'FCP-ST divergente',
+    diferenca_icms: 'ICMS divergente',
+    diferenca_fcp: 'FCP divergente',
+    diferenca_desonerado: 'Desoneração divergente',
     quantidade: 'Quantidade divergente',
     sem_pedido: 'Sem pedido',
     sem_produtos_cadastrados: 'Sem produtos cadastrados',
@@ -202,6 +226,7 @@
     nfKeySelecaoPedidosVisitada: '',
     preCadastroEsperaDesde: 0,
     divergenciaPendente: null,
+    crfExec: null,
     historico: [],
     atualizadoEm: '',
 
@@ -782,6 +807,7 @@
       autoAbortar: salvo.autoAbortar === undefined ? true : Boolean(salvo.autoAbortar),
       // Marcado por padrão; false explícito é respeitado em todas as janelas.
       priorizarPedidosAntigos: salvo.priorizarPedidosAntigos !== false,
+      modoPedidosCRF: ['melhor','antigo','novo'].includes(salvo.modoPedidosCRF) ? salvo.modoPedidosCRF : 'melhor',
       pularFalhasPesquisaPedidos: salvo.pularFalhasPesquisaPedidos === true,
       falhaAutoAprovacao: 'abortar',
       acaoItensBloqueadosCustoPreco: 'abortar',
@@ -1088,6 +1114,7 @@
 
     const nome = [...new Set(nomes)].join(', ');
     const comparacao = normalizarComparacao(nome);
+    const catalogo = catalogoAtivoCrf();
     const valorInvalido = !nome
       || comparacao === '-'
       || comparacao.includes('sem comprador')
@@ -1095,7 +1122,8 @@
       || comparacao.includes('buscando');
 
     return {
-      pronto: renderizado && !emConsulta,
+      pronto: renderizado && !emConsulta && Boolean(catalogo) &&
+        (valorInvalido || nomes.every(n => catalogo.has(normalizarComparacao(n)))),
       nome: valorInvalido ? '' : nome,
     };
   }
@@ -1107,6 +1135,54 @@
   // =====================================================
   function nomesEmComprador(comprador) {
     return String(comprador || '').split(/\s*,\s*/).map(normalizarTexto).filter(Boolean);
+  }
+
+  // CRF: catálogo confirmado pelo módulo Compradores v2.9.0; nenhum acesso Firebase.
+  function catalogoAtivoCrf() {
+    try {
+      const c = JSON.parse(localStorage.getItem(CHAVE_SETORES_CRF) || 'null');
+      const t = c?.coletadoEm;
+      if (c?.v !== 1 || !Number.isFinite(t) || t > Date.now() || Date.now()-t >= TTL_SETORES_CRF || !Array.isArray(c.linhas) || !c.linhas.length) return null;
+      const chaves = new Set(), nomes = new Map();
+      for (const l of c.linhas) {
+        const k = String(l?.setorKey || ''), nome = normalizarTexto(l?.comprador);
+        if (!/^\d+$/.test(k) || chaves.has(k) || typeof l?.ativo !== 'boolean' || !nome) return null;
+        chaves.add(k);
+        if (l.ativo) nomes.set(normalizarComparacao(nome), nome);
+      }
+      return nomes.size ? nomes : null;
+    } catch (_) { return null; }
+  }
+
+  function lerIgnoradosCrf() {
+    try {
+      const raw = localStorage.getItem(CHAVE_IGNORADOS_COMPRADORES);
+      if (raw === null) return [...IGNORADOS_PADRAO_CRF];
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr) && arr.every(n => typeof n === 'string' && normalizarTexto(n))) return [...new Set(arr.map(normalizarTexto))];
+    } catch (_) {}
+    return [...IGNORADOS_PADRAO_CRF];
+  }
+
+  function mudarIgnoradoCrf(nome, marcado) {
+    nome = normalizarTexto(nome);
+    if (!nome) return;
+    const nomes = new Map(lerIgnoradosCrf().map(n => [normalizarComparacao(n), n]));
+    if (marcado) nomes.set(normalizarComparacao(nome), nome);
+    else nomes.delete(normalizarComparacao(nome));
+    localStorage.setItem(CHAVE_IGNORADOS_COMPRADORES, JSON.stringify([...nomes.values()]));
+    atualizarPainel();
+  }
+
+  function cancelamentoCacheCrf(nfKey) {
+    const chave = String(nfKey || '');
+    if (!/^\d+$/.test(chave)) return false;
+    try {
+      const c = JSON.parse(localStorage.getItem(CHAVE_SEFAZ_CRF) || 'null');
+      const agora = Date.now();
+      return c?.v === 1 && Array.isArray(c.r) && c.r.some(r => Array.isArray(r) && r.length === 3 &&
+        String(r[0]) === chave && r[1] === 'C' && Number.isFinite(r[2]) && r[2] <= agora && agora-r[2] < TTL_SEFAZ_CRF);
+    } catch (_) { return false; }
   }
 
   function lerSelecaoCompradores() {
@@ -1130,25 +1206,18 @@
   }
 
   function nomesDisponiveisCompradores() {
-    const nomes = new Map();
-    const incluir = (nome) => {
-      const valor = normalizarTexto(nome);
-      if (valor) nomes.set(normalizarComparacao(valor), valor);
-    };
-    try {
-      const catalogo = JSON.parse(localStorage.getItem(CHAVE_CATALOGO_COMPRADORES) || '[]');
-      if (Array.isArray(catalogo)) catalogo.forEach(incluir);
-    } catch {}
-    lerEstado().fila.forEach(nota => nomesEmComprador(nota.comprador).forEach(incluir));
-    lerSelecaoCompradores().nomes.forEach(incluir);
-    return [...nomes.values()].sort((x, y) => x.localeCompare(y, 'pt-BR'));
+    return [...(catalogoAtivoCrf()?.values() || [])].sort((x,y) => x.localeCompare(y,'pt-BR'));
   }
 
   function compradorEstaSelecionado(nome) {
+    const catalogo = catalogoAtivoCrf();
+    if (!catalogo) return false;
+    const nomes = nomesEmComprador(nome).map(normalizarComparacao);
+    if (!nomes.length || nomes.some(n => !catalogo.has(n))) return false;
+    const ignorados = new Set(lerIgnoradosCrf().map(normalizarComparacao));
     const selecao = lerSelecaoCompradores();
-    if (selecao.modo === 'todos') return true;
     const selecionados = new Set(selecao.nomes.map(normalizarComparacao));
-    return nomesEmComprador(nome).some(item => selecionados.has(normalizarComparacao(item)));
+    return nomes.some(n => !ignorados.has(n) && (selecao.modo === 'todos' || selecionados.has(n)));
   }
 
   function mudarSelecaoComprador(nome, marcado) {
@@ -1190,6 +1259,58 @@
       .filter(tipo => Object.hasOwn(TIPOS_DIVERGENCIA, tipo));
     return lista.some(tipo => tipo !== 'itens' && tipo !== 'outros')
       ? lista.filter(tipo => tipo !== 'itens' && tipo !== 'outros') : lista;
+  }
+
+  // CRF 0.5.33: impedimento acumulado é diferente de alerta provisório da tela.
+  function crfExecAtual(estado = lerEstado(), nota = notaAtual(estado)) {
+    const r = estado.crfExec;
+    return r?.v === 1 && r.nfKey === somenteNumeros(nota?.nfKey) && r.indice === estado.indiceAtual && typeof r.id === 'string' && Array.isArray(r.bloqueios) ? r : null;
+  }
+  function crfNovo(estado, nota) {
+    return {v:1, nfKey:somenteNumeros(nota.nfKey), indice:estado.indiceAtual, id:ABA_ID+'-'+Date.now(), inicio:Date.now(), bloqueios:[], totalizacaoOk:false, pedidoVarredura:null, autorizacao:null};
+  }
+  function crfAtualizar(fn) {
+    const e=lerEstado(), r=crfExecAtual(e);
+    if(!r || !e.executando || !conferirIdentidadeDaNota()) throw new Error('CRF: execução ou NF não comprovada; nenhuma liberação autorizada.');
+    return salvarEstado({...e, crfExec:fn(r)}).crfExec;
+  }
+  function crfAcumular(tipo, motivo, itens=[]) {
+    return crfAtualizar(r=>{
+      const b={tipo,motivo:normalizarTexto(motivo),itens};
+      const chave=JSON.stringify(b);
+      return {...r,autorizacao:null,bloqueios:r.bloqueios.some(x=>JSON.stringify(x)===chave)?r.bloqueios:[...r.bloqueios,b]};
+    });
+  }
+  function crfMotivo(r) {return r.bloqueios.map(b=>b.motivo).filter(Boolean).join(' / ');}
+  function crfTipos(r) {return [...new Set(r?.bloqueios?.map(b=>b.tipo).filter(t=>Object.hasOwn(TIPOS_DIVERGENCIA,t))||[])];}
+  function crfRelatorioValido(rel, pedido, cid) {
+    return !!pedido && rel?.contract==='crf-divergencias-varredura' && rel.schemaVersion===2 && rel.nfKey===pedido.nfKey && rel.cid===cid && rel.pedidoRobo===pedido.id && rel.execucaoRobo===pedido.execucaoRobo && Number(rel.inicio)>=pedido.em-1000 && Number(rel.atualizadoEm)>=Number(rel.inicio) && rel.atualizadoEm<=Date.now()+1000 && Array.isArray(rel.itens) && Array.isArray(rel.aprovados) && Number.isInteger(rel.totalDivergencias) && rel.totalDivergencias>0 && rel.itens.length===rel.analisados && new Set(rel.itens.map(i=>i.divergenciaKey)).size===rel.itens.length;
+  }
+  function crfTipoCampo(c) {
+    if (c.status==='regra-icms-diferente'||(c.categoria==='fiscal'&&/regra.*icms/i.test(c.motivo||'')))return 'regra_icms';
+    if(c.status==='regra-st-diferente'||(c.categoria==='fiscal'&&/regra.*st/i.test(c.motivo||'')))return 'regra_st';
+    if(c.chave==='total_diferenca')return '';
+    return Object.hasOwn(TIPOS_DIVERGENCIA,c.chave)?c.chave:c.categoria==='fiscal'?'fiscal':'comercial';
+  }
+  function crfConsumirVarredura(rel) {
+    for(const i of rel.itens.filter(i=>i.estado==='impeditiva')) {
+      const tipos=[...new Set((i.impeditivos||[]).map(crfTipoCampo).filter(Boolean))];
+      for(const t of tipos.length?tipos:['valor'])crfAcumular(t,TIPOS_DIVERGENCIA[t],[{produtoKey:String(i.produtoKey),divergenciaKey:String(i.divergenciaKey),descricao:i.descricao,campos:(i.impeditivos||[]).filter(c=>crfTipoCampo(c)===t)}]);
+    }
+  }
+  function crfVarreduraConcluida(r) {
+    if(!r?.pedidoVarredura)return true;
+    try {
+      const s=JSON.parse(sessionStorage.getItem('crf:divergencias:varredura:v1')||'null');
+      return s?.id && s.nfKey===r.nfKey && s.pedidoRobo===r.pedidoVarredura.id && s.execucaoRobo===r.id && s.cid===r.pedidoVarredura.cid && s.fase==='concluida' && s.keys.length>0 && s.keys.every(k=>s.itens[k]?.estado==='dentro' && s.aprovados[k]?.produtoKey===s.itens[k].produtoKey);
+    }catch(_){return false;}
+  }
+  // Somente liberação automática. O registro não é apagado ao sair de uma tela.
+  function crfDecisaoFinal(r) {
+    if(!r)return {ok:false,tecnica:true,motivo:'Execução CRF ausente ou não comprovada.'};
+    if(r.bloqueios.length)return {ok:false,tecnica:false,motivo:crfMotivo(r)};
+    if(!r.totalizacaoOk || !crfVarreduraConcluida(r))return {ok:false,tecnica:true,motivo:'Totalização ou varredura ainda não confirmada.'};
+    return {ok:true};
   }
 
   function pendenciaDivergenciaDaNota(estado, nota) {
@@ -1260,10 +1381,16 @@
     if (status !== 'abortada') return;
     const pendente = pendenciaDivergenciaDaNota(estado, nota);
     const telaGrade = estado.ultimaTela === 'divergencia_itens' || pendente?.tela === 'divergencia_itens' || grade !== null;
-    const tipos = (telaGrade ? (grade?.tipos || []) : combinarTiposDivergencia(pendente?.tipos, tiposDivergenciaPorMotivo(motivo)))
+    const crf = crfExecAtual(estado, nota);
+    const tipos = combinarTiposDivergencia(crfTipos(crf), crf?.bloqueios?.length ? [] : telaGrade ? (grade?.tipos || []) : combinarTiposDivergencia(pendente?.tipos, tiposDivergenciaPorMotivo(motivo)))
       .filter(tipo => tipo !== 'sem_pedido' || !estado.tentativas[`${nota.nfKey}:pesquisa_pedidos_incompleta`]);
     if (!tipos.length) return; // aborto técnico/manual sem divergência identificada
     registros[nfKey] = registroAbortoDivergencia(nota, tipos, motivo, finalizadaEm);
+    if(crf?.bloqueios.length) { registros[nfKey].crfBloqueios=crf.bloqueios; registros[nfKey].crfContagens=crfContagens(nota,crf); }
+    if (opcoes.forcarAvancoManual === true && nota.status === 'pausada_para_analise' && pendente?.tipos?.length) {
+      registros[nfKey].crfMotivoContagem = normalizarTexto(nota.detalheStatus);
+    }
+    registros[nfKey].crfResumoItens = crfResumoItensRelatorio(registros[nfKey]);
     if (telaGrade && grade) registros[nfKey].avaliacaoAuto = { itemKey: grade.itemKey, limites: grade.limites, impeditivos: grade.impeditivos, incertos: grade.incertos };
     registros[nfKey].verificacaoDefinitiva = abortoComResultadoDefinitivo(registros[nfKey], motivo, opcoes);
     gravarRelatorioDivergencias(registros);
@@ -1349,16 +1476,107 @@
       comprador === '__todos__' || nomesEmComprador(item.comprador).some(nome => normalizarComparacao(nome) === normalizarComparacao(comprador)));
   }
 
+  function crfContagens(nota,r) {
+    try {
+      const mapa=JSON.parse(localStorage.getItem('bsa:compradores-por-nf:local:v2')||'null');
+      const reg=mapa?.registros?.[r.nfKey];
+      const dados=reg?.dadosItensNf, validado=validarDadosCadastroPre(dados,r.nfKey);
+      const setores=JSON.parse(localStorage.getItem('crf:compradores:setores:v1')||'null');
+      if(!validado||!(reg.expiraEm>Date.now())||setores?.v!==1||Date.now()-setores.coletadoEm>=3600000||Date.now()<setores.coletadoEm)return null;
+      const grupos={};
+      for(const b of r.bloqueios){
+        const g=grupos[b.tipo]||(grupos[b.tipo]={global:[],porComprador:{},incerto:false});
+        if(!b.itens?.length){g.incerto=true;continue;}
+        for(const i of b.itens){
+          let p=String(i.produtoKey||'');
+          if(!dados.itens.some(x=>String(x.produtoKey)===p)&&b.tipo==='custo_preco'){
+            const candidatos=[...new Set((r.selecao?.provas||[]).filter(pr=>pr.produtoOrigemPedido===p&&pr.produtoPedido===pr.produtoKey).map(pr=>pr.produtoKey))];
+            if(candidatos.length===1)p=candidatos[0];
+          }
+          const linhas=dados.itens.filter(x=>String(x.produtoKey)===p);
+          const ps=(reg.produtoCompradores||[]).filter(x=>String(x.codigo)===p);
+          if(linhas.length!==1||ps.length!==1){g.incerto=true;continue;}
+          const n=normalizarComparacao(ps[0].comprador);
+          if(!nomesEmComprador(nota.comprador).some(x=>normalizarComparacao(x)===n)||!setores.linhas.some(x=>x.ativo===true&&String(x.setorKey)===String(ps[0].setorKey)&&normalizarComparacao(x.comprador)===n)){g.incerto=true;continue;}
+          const k=String(linhas[0].indice); if(!g.global.includes(k))g.global.push(k);
+          const arr=g.porComprador[n]||(g.porComprador[n]=[]);if(!arr.includes(k))arr.push(k);
+        }
+      }
+      return {total:validado.total,grupos};
+    }catch(_){return null;}
+  }
+
+  // CRF: contagem por linha faturada, inclusive nos abortos nativos sem varredura.
+  function crfNumeroRelatorio(item) {
+    return numeroNfDaChaveAcesso(item.chaveAcesso) || String(item.numero || item.nfKey).trim().replace(/^(\d+)\s*[-–—]\s*\d+$/, '$1');
+  }
+  function crfTotalRelatorio(item) {
+    const salvo = item.crfResumoItens?.total || item.crfContagens?.total;
+    if (Number.isSafeInteger(salvo) && salvo > 0) return salvo;
+    // O cache do comprador é prova da quantidade de linhas, não de saldo/vínculo.
+    const totais = [];
+    for (const [i, chave] of CHAVES_COMPRADORES_PRE_CADASTRO.entries()) {
+      try {
+        const mapa = JSON.parse((i === 0 ? localStorage : sessionStorage).getItem(chave) || 'null');
+        const reg = mapa?.registros?.[item.nfKey];
+        if (mapa?.versao !== 1 || !reg || !(reg.expiraEm > Date.now())) continue;
+        const a = validarDadosCadastroPre(reg.dadosItensNf, item.nfKey);
+        if (a) totais.push(a.total);
+      } catch (_) {}
+    }
+    return totais.length && new Set(totais).size === 1 ? totais[0] : null;
+  }
+  function crfResumoItensRelatorio(item) {
+    // Apenas motivos inequívocos do próprio fluxo. Não converter contagem de pedidos em itens.
+    const motivo = normalizarComparacao(item.crfMotivoContagem || item.motivo || '').replace(/^resultado automatico abortada: /,'');
+    const total = crfTotalRelatorio(item);
+    const inteiro = /^(?:a bluesoft chegou em .*nao apresentou nenhum pedido vinculado ou disponivel para tentar vinculo|correcao de pedidos: sem pedido: nenhum pedido foi encontrado pela bluesoft apos a recuperacao|nf sem pedido de bonificacao)/.test(motivo);
+    const semCompativel = /^sem pedido compativel: \d+\/\d+ pedidos elegiveis consultados sem falhas e sem correspondencia com saldo positivo/.test(motivo);
+    const faltantes = motivo.match(/a bluesoft mostrou (\d+) item\(ns\) nao encontrado\(s\) no\(s\) pedido\(s\) selecionado\(s\)/);
+    const cadastro = motivo.match(/^sem produtos cadastrados: (\d+)\/(\d+) item\(ns\) faturado\(s\)/);
+    const g = item.crfContagens?.grupos || {};
+    const resumo = {total, semPedido:null, semCadastro:null, semCompativel};
+    if (cadastro && +cadastro[1] > 0 && +cadastro[1] <= +cadastro[2] && (!total || total === +cadastro[2])) {
+      resumo.total = +cadastro[2]; resumo.semCadastro = +cadastro[1];
+    }
+    if (total) {
+      if (inteiro || semCompativel) resumo.semPedido = total;
+      else if (faltantes && +faltantes[1] > 0 && +faltantes[1] <= total) resumo.semPedido = +faltantes[1];
+      else if (g.sem_pedido && !g.sem_pedido.incerto && g.sem_pedido.global?.length === total) resumo.semPedido = total;
+    }
+    return resumo;
+  }
   function textoRelatorioWhatsApp(comprador) {
     const compradores = comprador === '__todos__' ? nomesDoRelatorio() : [comprador];
     const grupos = compradores.map(nome => {
       const itens = registrosDoCompradorRelatorio(nome);
       if (!itens.length) return '';
       const linhas = itens.map(item => {
-        const tipos = item.tipos.map(tipo => TIPOS_DIVERGENCIA[tipo]).filter(Boolean);
-        return `NF nº ${item.numero || item.nfKey} - ${tipos.join(' / ') || 'Conferir divergência'}`;
-      });
-      return `*Divergências - ${nome}*\n${linhas.join('\n')}`;
+        const c=item.crfContagens, n=normalizarComparacao(nome);
+        const resumo=crfResumoItensRelatorio(item);
+        const tipos=item.tipos.flatMap(tipo=>{
+          const label=TIPOS_DIVERGENCIA[tipo]; if(!label)return [];
+          const g=c?.grupos?.[tipo];
+          if(tipo==='sem_produtos_cadastrados' && resumo.semCadastro) return [`Produtos sem cadastro (${resumo.semCadastro})`];
+          if(tipo==='sem_pedido' || tipo==='sem_pedido_bonificacao') {
+            const sufixo=tipo==='sem_pedido_bonificacao'?' de bonificação':'';
+            if(resumo.total && resumo.semPedido===resumo.total && !(c?.grupos?.sem_saldo?.global?.length)) return [`NF inteira sem pedido${sufixo}${resumo.semCompativel?' compatível':''} (${resumo.total}/${resumo.total})`];
+            if(g && !g.incerto && c.total) {
+              const qtd=g.porComprador[n]?.length||0;
+              return qtd?[`Produtos sem pedido${sufixo} (${qtd}/${c.total})`]:[];
+            }
+            if(resumo.semPedido && resumo.total) return [`Produtos sem pedido${sufixo} (${resumo.semPedido}/${resumo.total})${nomesEmComprador(item.comprador).length>1?' — total da NF':''}`];
+            return [`Produtos sem pedido${sufixo} (contagem a conferir)`];
+          }
+          if(!g)return [label];
+          if(g.incerto)return [label+' (atribuição/contagem a conferir)'];
+          const qtd=g.porComprador[n]?.length||0;
+          return qtd?[`${label} (${qtd}/${c.total})`]:[];
+        });
+        const numero=crfNumeroRelatorio(item);
+        return tipos.length?`NF nº ${numero} - ${tipos.join(' / ')}`:'';
+      }).filter(Boolean);
+      return linhas.length?`*Divergências - ${nome}*\n${linhas.join('\n')}`:'';
     }).filter(Boolean);
     return grupos.join('\n\n');
   }
@@ -1427,8 +1645,10 @@
     const vistos = new Set();
     let aguardandoComprador = 0;
     let semComprador = 0;
+    let canceladas = 0;
 
     for (const linha of linhas) {
+      if (estadoDaLinhaConsultaJson(linha).canceladaSefaz) { canceladas++; continue; }
       const comprador = compradorDaLinha(linha);
       if (!comprador.pronto) {
         aguardandoComprador += 1;
@@ -1450,6 +1670,7 @@
       notas,
       aguardandoComprador,
       semComprador,
+      canceladas,
     };
   }
 
@@ -1465,6 +1686,7 @@
       return;
     }
 
+    if (!catalogoAtivoCrf()) { alertaDoRobo('Catálogo CRF indisponível ou vencido. Atualize S no Compradores v2.9.0 antes de mapear.'); return; }
     const resumo = obterResumoDaGrade();
     const verificadas = lerNotasVerificadas();
     const notasNovas = resumo.notas.filter((nota) => !verificadas.has(somenteNumeros(nota.nfKey)));
@@ -1475,7 +1697,8 @@
     const detalhes = [
       `${fila.length} nota(s) nova(s) mapeada(s)`,
       jaVerificadasIgnoradas ? `${jaVerificadasIgnoradas} já verificada(s) ignorada(s)` : '',
-      foraDaSelecao ? `${foraDaSelecao} de outros compradores fora da fila` : '',
+      foraDaSelecao ? `${foraDaSelecao} fora da seleção ou exclusivamente de compradores ignorados` : '',
+      resumo.canceladas ? `${resumo.canceladas} cancelada(s) ignorada(s)` : '',
       resumo.semComprador ? `${resumo.semComprador} sem comprador ignorada(s)` : '',
       resumo.aguardandoComprador ? `${resumo.aguardandoComprador} ainda aguardando a outra extensão` : '',
     ].filter(Boolean).join(' • ');
@@ -1773,7 +1996,7 @@
     // Mantemos o nome canceladaSefaz por compatibilidade com o JSON/Firebase
     // já usado pelo robô, mas a detecção abaixo cobre qualquer NF cancelada.
     const canceladaSefaz =
-      elementos.some((elemento, indice) => {
+      cancelamentoCacheCrf(nfKeyDaLinha(linha)) || elementos.some((elemento, indice) => {
         const texto = textos[indice] || '';
         const src = String(
           elemento.getAttribute?.('src') ||
@@ -2615,6 +2838,7 @@
       return;
     }
 
+    if (estado.modoExecucao === 'lancar' && !catalogoAtivoCrf()) return; // reavaliado pelo monitor
     if (estado.modoExecucao === 'lancar' && !compradorEstaSelecionado(comprador.nome)) {
       atualizarNotaAtual(item => ({
         ...item, ...dados,
@@ -3145,6 +3369,7 @@
       nfKeySelecaoPedidosVisitada: '',
       preCadastroEsperaDesde: 0,
       divergenciaPendente: null,
+      crfExec: null,
       etapa: terminou ? 'fila_concluida' : 'proxima_nota',
       mensagem: terminou
         ? `Fila concluída. Última nota: ${status}.`
@@ -3637,6 +3862,7 @@
     salvarEstado({
       ...estado,
       etapa: 'abrindo_tela_recebimento',
+      crfExec: crfExecAtual(estado, nota) ? {...crfExecAtual(estado,nota),totalizacaoOk:false,pedidoVarredura:null,autorizacao:null,selecao:null} : crfNovo(estado,nota),
       preCadastroEsperaDesde: 0,
       mensagem: `Abrindo ${nota.nota || `nfKey ${nota.nfKey}`} — comprador: ${nota.comprador}.`,
       nfKeyAtual: nota.nfKey,
@@ -3712,7 +3938,8 @@
       estado.modoFila === 'chaves_json' &&
       estado.modoExecucao === 'consulta';
     const selecao = lerSelecaoCompradores();
-    if (!somenteConsulta && selecao.modo === 'selecionados' && !selecao.nomes.length) {
+    if (!somenteConsulta && !catalogoAtivoCrf()) { alertaDoRobo('Atualize o catálogo no módulo Compradores (S) antes de iniciar.'); return; }
+    if (!somenteConsulta && !nomesDisponiveisCompradores().some(compradorEstaSelecionado)) {
       alertaDoRobo('Nenhum comprador selecionado para lançamento. Marque pelo menos um comprador antes de iniciar.');
       return;
     }
@@ -4644,7 +4871,7 @@
           // que limpa acaoAtual. Revalida a grade inteira antes de qualquer aborto.
           salvarEstado({ ...estado, recuperacaoPedidos: { ...recuperacao, pedidoUnicoRejeitado: numero } });
           registrar(`Pedido único ${numero}: retorno direto após itens não encontrados, sem vínculo para desvincular. Não repetirei a seleção.`, 'info');
-          registrarFalhaCorrecaoPedidos(`Sem pedido: único pedido disponível (${numero}) já rejeitado pela Bluesoft por itens não encontrados.`, true);
+          registrarFalhaCorrecaoPedidos(`Sem pedido: único pedido disponível (${numero}) já rejeitado pela Bluesoft por itens não encontrados.${Number.isSafeInteger(recuperacao.itensNaoEncontrados)&&recuperacao.itensNaoEncontrados>0?` A Bluesoft mostrou ${recuperacao.itensNaoEncontrados} item(ns) não encontrado(s) no(s) pedido(s) selecionado(s).`:''}`, true);
           return false; // jamais continuar para a vinculação manual
         }
       }
@@ -4753,6 +4980,7 @@
     ].join('|');
 
     if (!ficouEstavel('divergencia_regras_fiscais_regra_diferente', assinatura, 1800)) return;
+    crfAcumular('fiscal','Regra fiscal diferente: avanço solicitado somente para análise.');
 
     const clicou = solicitarAcao(
       chaveAcao,
@@ -5146,6 +5374,7 @@
       return;
     }
 
+    if(analise.dataset.crfProtocolo!=='2'){pausarAutomacao('Instale extensão CRF 1.0.16. Seleção não autorizada.');return;}
     const tipo = normalizarComparacao(analise.dataset.tipo || '');
     const mensagem = normalizarTexto(analise.textContent);
     const nfEsperada = somenteNumeros(notaSelecao.nfKey);
@@ -5219,8 +5448,13 @@
       // O resultado "manual" pode significar APENAS que havia um pedido
       // disponível. Nesse caso, o marcador informa 1 selecionado, mas o
       // checkbox real pode continuar desmarcado. Verificar, marcar e vincular.
-      if (checkboxes.length === 1
-        && vincularPedidoUnicoComMarcadorManual(analise, checkboxes, botao)) return;
+      // CRF 0.5.33: única opção elegível, identificada pela extensão 1.0.18.
+      // Tenta o vínculo nativo; não registra cobertura comercial presumida.
+      if (checkboxes.length === 1 && analise.dataset.crfPedidoUnico === String(checkboxes[0].value) &&
+          analise.dataset.crfPedidoUnico && !checkboxes[0].disabled && elementoVisivel(checkboxes[0]) &&
+          checkboxes[0].dataset.bsaIgnorado !== '1') {
+        if (vincularPedidoUnicoComMarcadorManual(analise, checkboxes, botao)) return;
+      }
 
       // Com vários pedidos, preservamos a análise da outra extensão e
       // nunca arriscamos selecionar qualquer pedido aleatoriamente.
@@ -5244,6 +5478,21 @@
         pausarFalhaTecnicaPedidos('Resultado sem pedido sem prova integral ou com tela inconsistente.');
         return;
       }
+      if(prova.tipoNF==='2'&&prova.tipoIncompativel===true){
+        const dados=lerCadastroPreDoCompradores(nfEsperada,notaSelecao.comprador);
+        crfAcumular('sem_pedido_bonificacao','NF sem pedido de bonificação',dados?.codigos?.map(produtoKey=>({produtoKey}))||[]);
+        abortarAutomaticamente('NF sem pedido de bonificação');return;
+      }
+      const dados=lerCadastroPreDoCompradores(nfEsperada,notaSelecao.comprador);
+      if(dados&&Array.isArray(prova.diagnosticos)&&prova.diagnosticos.length===prova.total){
+        for(const k of new Set(dados.codigos)){
+          const encontrados=prova.diagnosticos.flatMap(d=>(d.produtosNf||[]).filter(i=>i.produtoKey===k));
+          const saldos=encontrados.flatMap(i=>i.saldosExatos||[]);
+          const tipo=saldos.some(x=>x.pedido>0)&&saldos.every(x=>x.saldo<=0)?'sem_saldo':'sem_pedido';
+          crfAcumular(tipo,TIPOS_DIVERGENCIA[tipo],[{produtoKey:k}]);
+        }
+        abortarAutomaticamente(crfMotivo(crfExecAtual()));return;
+      }
       registrarDivergenciaNota('sem_pedido');
       abortarAutomaticamente(`Sem pedido compatível: ${prova.concluidos}/${prova.total} pedidos elegíveis consultados sem falhas e sem correspondência com saldo positivo.`);
       return;
@@ -5264,6 +5513,8 @@
 
     const nota = notaAtual();
     if (!nota || !botaoPronto(botao)) return;
+    let selecao;try{selecao=JSON.parse(analise.dataset.crfSelecao||'null');}catch(_){}
+    if(selecao?.nfKey===nfEsperada&&Array.isArray(selecao.provas)&&Array.isArray(selecao.pedidos)&&selecao.pedidos.join(',')===valoresSelecionados&&Number(selecao.em)>=crfExecAtual()?.inicio)crfAtualizar(r=>({...r,selecao}));
     if (analise.dataset.bsaPesquisaIncompleta === '1') {
       const estado = lerEstado();
       const chave = `${nota.nfKey}:pesquisa_pedidos_incompleta`;
@@ -5446,11 +5697,11 @@
     const fornecedor = fornecedorAtualDaTela();
     const assinatura = `${fornecedor.chave}|${resumo.quantidade}|${botao.disabled}`;
     if (!ficouEstavel('itens_bloqueados_custo_preco', assinatura, 1200)) return;
-    const exemplo = resumo.exemplos[0] ? ` Exemplo: ${resumo.exemplos[0]}.` : '';
-    registrarDivergenciaNota('custo_preco');
-    abortarAutomaticamente(
-      `Bloqueio custo/preço (${resumo.quantidade})${fornecedor.nome ? ` — fornecedor ${fornecedor.nome}` : ''}.${exemplo} Abortar atual → próxima.`,
-    );
+    const itens=Array.from(document.querySelectorAll('#tabelaItensBloquedos tbody tr')).filter(l=>l.cells.length>=7).map(l=>({produtoKey:somenteNumeros(l.cells[0].textContent),descricao:normalizarTexto(l.cells[1].textContent),custo:normalizarTexto(l.cells[2].textContent),preco:normalizarTexto(l.cells[3].textContent),diferenca:normalizarTexto(l.cells[4].textContent),percentual:normalizarTexto(l.cells[5].textContent),limite:normalizarTexto(l.cells[6].textContent)}));
+    if(!itens.length || itens.some(i=>!i.produtoKey)){pausarAutomacao('CRF: tabela de custo não interpretada; não avançar.');return;}
+    crfAcumular('custo_preco',`Bloqueio custo/preço (${itens.length} item(ns))`,itens);
+    const nota=notaAtual();
+    solicitarAcao(`${nota.nfKey}:custo_preco:prosseguir`,'custo_preco_prosseguir','Bloqueio de custo registrado; prosseguindo SOMENTE para análise, liberação impedida.',botao);
   }
 
   function tratarTotalizacao() {
@@ -5484,20 +5735,15 @@
     }
     const diferencasNaoZero = valoresDiferenca.filter((valor) => Math.abs(valor) > 0.004);
     const naoPedidosNaoZero = valoresNaoPedidos.filter((valor) => Math.abs(valor) > 0.004);
-    if (diferencasNaoZero.length || naoPedidosNaoZero.length) {
-      if (diferencasNaoZero.length) registrarDivergenciaNota('valor');
-      if (naoPedidosNaoZero.length) registrarDivergenciaNota('sem_pedido');
-      abortarAutomaticamente(
-        `Totalização divergente: ${diferencasNaoZero.length} diferença(s) e ${naoPedidosNaoZero.length} valor(es) em itens não pedidos diferente(s) de zero.`,
-      );
-      return;
-    }
+    if (diferencasNaoZero.length) crfAcumular('valor',`Totalização divergente: ${diferencasNaoZero.length} campo(s) não zerado(s)`);
+    if (naoPedidosNaoZero.length) crfAcumular('sem_pedido',`Totalização: ${naoPedidosNaoZero.length} campo(s) de itens não pedidos`);
+    crfAtualizar(r=>({...r,totalizacaoOk:true}));
 
     const nota = notaAtual();
     solicitarAcao(
       `${nota.nfKey}:totalizacao:prosseguir`,
       'totalizacao_prosseguir',
-      'Totalização conferida: diferenças e itens não pedidos zerados; clicando em Prosseguir.',
+      diferencasNaoZero.length||naoPedidosNaoZero.length?'Totalização com impeditivos registrados; avançando para análise.':'Totalização conferida: diferenças e itens não pedidos zerados; clicando em Prosseguir.',
       botao,
     );
   }
@@ -5673,9 +5919,6 @@
   // 2) status_divergencia_financeira
   // Com o Map acima, uma não reinicia mais o relógio da outra.
   function tratarDivergenciaFinanceira() {
-    if (document.querySelector('#select-status-divergencia-financeira')) {
-      registrarDivergenciaNota('financeira');
-    }
     const erro = mensagemErroVisivel();
     if (erro) {
       falharEFechar('divergencia_financeira_prosseguir', erro);
@@ -5710,7 +5953,8 @@
       return;
     }
     if (!autorizada || !['XML', 'ERP'].includes(origemEscolhida)) {
-      pausarAutomacao(`Divergência financeira não autorizada: ${motivoExtensao || 'sem fonte validada'}. Requer conferência manual; nota não abortada.`, 'financeiro_requer_revisao');
+      crfAcumular('financeira',`Divergência financeira não autorizada: ${motivoExtensao || 'sem fonte validada'}`);
+      abortarAutomaticamente(crfMotivo(crfExecAtual()));
       return;
     }
 
@@ -5817,148 +6061,39 @@
     if (!form || !produtos || !status || !statusAtual || !botao) return;
     // A grade é avaliada mesmo com AutoAprovar desligado. Não registrar antes do aborto.
 
-    if (lerAjustes().autoAprovacaoDivergencias) {
-      const wrapperAuto = document.querySelector('#bsa-auto-aprovacao-wrapper');
-      const checkboxAuto = wrapperAuto?.querySelector('input[type="checkbox"]');
-      const estadoExtensao = normalizarComparacao(wrapperAuto?.dataset.bsaAutoEstado || '');
-      const motivoExtensao = normalizarTexto(wrapperAuto?.dataset.bsaAutoMotivo || '');
-      const nota = notaAtual();
-      const chaveAtivacao = `${nota.nfKey}:${produtos.value}`;
-
-      if (!wrapperAuto || !checkboxAuto) {
-        if (ficouEstavel('aguardar_extensao_auto_aprovacao', location.href, 10000)) {
-          tratarFalhaAutoAprovacao(
-            'A opção Autoaprovar está ligada no robô, mas o controle “Auto aprovação” da extensão não apareceu.',
-            'extensao_auto_aprovacao_ausente',
-          );
-        }
-        return;
-      }
-
-      if (['bloqueada', 'erro', 'interrompida'].includes(estadoExtensao)) {
-        const avaliacao = lerAvaliacaoGrade();
-        if (estadoExtensao === 'bloqueada' && !avaliacao) {
-          if (ficouEstavel('aguardar_avaliacao_limites', `${chaveAtivacao}|${motivoExtensao}`, 10000)) {
-            pausarAutomacao('Auto aprovação bloqueada, mas a avaliação atual dos limites não está disponível. Confira as versões da extensão e da grade.', 'decisao_divergencia_itens');
-          }
-          return;
-        }
-        if (estadoExtensao === 'bloqueada' && avaliacao?.estado === 'dentro') {
-          pausarAutomacao('Os limites atuais já permitem este item, mas a extensão está parada por uma avaliação anterior. Confira e acione novamente a Auto aprovação.', 'decisao_divergencia_itens');
-          return;
-        }
-        tratarFalhaAutoAprovacao(
-          motivoExtensao
-            ? `A Auto aprovação da extensão foi interrompida: ${motivoExtensao}`
-            : 'A Auto aprovação da extensão foi interrompida.',
-          estadoExtensao === 'bloqueada'
-            ? 'auto_aprovacao_bloqueada_por_limite'
-            : 'auto_aprovacao_extensao_interrompida',
-        );
-        return;
-      }
-
-      if (checkboxAuto.checked || ['solicitada', 'rodando', 'prosseguindo'].includes(estadoExtensao)) {
-        const prosseguirEm = Number(wrapperAuto.dataset.bsaAutoProsseguirEm || 0);
-        if (estadoExtensao === 'prosseguindo'
-          && prosseguirEm
-          && Date.now() - prosseguirEm >= TEMPO_MAXIMO_TRANSICAO) {
-          tratarFalhaAutoAprovacao(
-            'A extensão aprovou os produtos, mas a Bluesoft não mudou de tela após o clique em Prosseguir.',
-            'auto_aprovacao_extensao_prosseguir',
-          );
-          return;
-        }
-
-        const estado = lerEstado();
-        const mensagem = estadoExtensao === 'prosseguindo'
-          ? 'Todos os produtos ficaram dentro dos limites; aguardando a extensão avançar a tela.'
-          : `Auto aprovação conferindo os produtos e os limites configurados (${produtos.options.length} produto(s)).`;
-        if (estado.etapa !== 'auto_aprovacao_divergencias' || estado.mensagem !== mensagem) {
-          salvarEstado({
-            ...estado,
-            etapa: 'auto_aprovacao_divergencias',
-            mensagem,
-            acaoAtual: '',
-            acaoSolicitadaEm: 0,
-          });
-        }
-        return;
-      }
-
-      if (wrapperAuto.dataset.rlnAtivado === chaveAtivacao) {
-        if (ficouEstavel('auto_aprovacao_desligada_apos_inicio', `${chaveAtivacao}|${estadoExtensao}`, 5000)) {
-          tratarFalhaAutoAprovacao(
-            motivoExtensao
-              ? `A extensão desligou a Auto aprovação: ${motivoExtensao}`
-              : 'A extensão desligou a Auto aprovação sem mudar de tela.',
-            'auto_aprovacao_extensao_interrompida',
-          );
-        }
-        return;
-      }
-
-      const assinaturaAuto = `${produtos.options.length}|${produtos.value}|${checkboxAuto.disabled}`;
-      if (!ficouEstavel('ativar_auto_aprovacao_extensao', assinaturaAuto, 1200)) return;
-      if (!elementoVisivel(checkboxAuto) || checkboxAuto.disabled) return;
-
-      wrapperAuto.dataset.rlnAtivado = chaveAtivacao;
-      wrapperAuto.dataset.rlnAtivadoEm = String(Date.now());
-      const estado = lerEstado();
-      salvarEstado({
-        ...estado,
-        etapa: 'ativando_auto_aprovacao_divergencias',
-        mensagem: 'Ativando o controle Auto aprovação da extensão. Ela conferirá os limites antes de aprovar cada produto.',
-        acaoAtual: '',
-        acaoSolicitadaEm: 0,
-      });
-      registrar('Controle Auto aprovação da extensão acionado pelo robô.', 'info');
-      clicarElemento(checkboxAuto);
+    const r=crfExecAtual(), nota=notaAtual();
+    if(!r){pausarAutomacao('CRF: execução ausente. Reinicie a fila na nova versão.');return;}
+    const w=document.querySelector('#bsa-auto-aprovacao-wrapper');
+    const checkbox=w?.querySelector('input[type="checkbox"]');
+    if(!w||!checkbox||w.dataset.crfProtocolo!=='2'){
+      if(ficouEstavel('crf_ext_ausente',location.href,12000))pausarAutomacao('Instale a extensão CRF 1.0.16 correspondente. Nenhuma aprovação solicitada.');return;
+    }
+    const cid=form.querySelector('[name="conversationId"]')?.value;
+    if(!cid){pausarAutomacao('CRF: sessão da divergência não identificada.');return;}
+    let p=r.pedidoVarredura;
+    if(p&&p.cid!==cid){pausarAutomacao('CRF: sessão da varredura mudou; não repetir aprovações.');return;}
+    if(!p){
+      if(!ficouEstavel('crf_iniciar_varredura',`${r.id}|${cid}|${produtos.options.length}`,1200))return;
+      if(checkbox.checked){pausarAutomacao('CRF: outra varredura já ativa; não vou assumir a execução.');return;}
+      p={id:ABA_ID+'-'+Date.now(),nfKey:r.nfKey,execucaoRobo:r.id,cid,em:Date.now(),somenteAnalise:!lerAjustes().autoAprovacaoDivergencias||r.bloqueios.length>0};
+      crfAtualizar(x=>({...x,pedidoVarredura:p}));
+      w.dataset.crfPedidoRobo=JSON.stringify(p);
+      clicarElemento(checkbox);return;
+    }
+    let rel;try{rel=JSON.parse(w.dataset.crfVarredura||'null');}catch(_){}
+    if(!crfRelatorioValido(rel,p,cid)){
+      if(Date.now()-p.em>30000)pausarAutomacao('CRF: varredura não confirmou o pedido do Robô. Não avançar.');return;
+    }
+    if(['varrer','aprovar','concluida'].includes(rel.estado)){
+      if(Date.now()-rel.atualizadoEm>60000)pausarAutomacao('CRF: varredura sem progresso; confira a tela antes de retomar.');
       return;
     }
-
-    const textoStatus = normalizarTexto(status.selectedOptions?.[0]?.textContent || status.value);
-    const statusComparacao = normalizarComparacao(textoStatus);
-    const aprovado = statusComparacao.startsWith('aprovar');
-    const jaEstavaSalvo = String(status.value) === String(statusAtual.value);
-    const assinatura = [
-      produtos.options?.length || 0,
-      produtos.value,
-      status.value,
-      statusAtual.value,
-      textoStatus,
-      botao.disabled,
-    ].join('|');
-
-    if (!aprovado) {
-      if (ficouEstavel('divergencia_itens_status', assinatura, 5000)) {
-        pausarAutomacao(
-          `A divergência do produto está em “${textoStatus}”. Só avanço automaticamente quando a própria Bluesoft já trouxer o status “Aprovar”.`,
-          'decisao_divergencia_itens',
-        );
-      }
-      return;
-    }
-
-    if (!jaEstavaSalvo) {
-      if (ficouEstavel('divergencia_itens_nao_salva', assinatura, 5000)) {
-        pausarAutomacao(
-          `O status da divergência foi alterado para “${textoStatus}”, mas ainda não está salvo. Confira e clique em Salvar manualmente antes de retomar.`,
-          'decisao_divergencia_itens_nao_salva',
-        );
-      }
-      return;
-    }
-
-    if (!ficouEstavel('divergencia_itens', assinatura, 2200)) return;
-
-    const nota = notaAtual();
-    solicitarAcao(
-      `${nota.nfKey}:divergencia_itens:${produtos.value}:prosseguir`,
-      'divergencia_itens_prosseguir',
-      `Divergência do produto está aprovada e salva; clicando em Prosseguir (${produtos.options.length} produto(s) na lista).`,
-      botao,
-    );
+    if(!['bloqueada','erro','interrompida','somente_analise'].includes(rel.estado)){pausarAutomacao('CRF: estado de varredura desconhecido.');return;}
+    crfConsumirVarredura(rel);
+    const atual=crfExecAtual();
+    const tecnico=!rel.completa||rel.inconclusivos>0||['erro','interrompida'].includes(rel.estado);
+    if(atual.bloqueios.length){abortarAutomaticamente(crfMotivo(atual),{falhaTecnica:tecnico});return;}
+    pausarAutomacao(tecnico?'CRF: varredura inconclusiva. '+rel.motivo:'CRF: somente análise concluída, sem autorização para aprovar.');
   }
 
   function tratarFinalRomaneio() {
@@ -5976,8 +6111,10 @@
       return;
     }
 
+    const r=crfExecAtual(estado,nota), decisao=crfDecisaoFinal(r);
+    if(!decisao.ok){if(decisao.tecnica)pausarAutomacao('CRF: '+decisao.motivo);else abortarAutomaticamente(decisao.motivo);return;}
     const botaoAutoLib = document.getElementById('btnAutoLiberarRecebimento');
-    if (!botaoAutoLib || botaoAutoLib.disabled) {
+    if (!botaoAutoLib || botaoAutoLib.disabled || botaoAutoLib.dataset.crfProtocolo!=='2') {
       if (ficouEstavel('romaneio_aguardando_autolib', nfKey, 8000)) {
         pausarAutomacao('O botão LIBERAR PARA RECEBER da extensão v1.0.9 não apareceu no Romaneio.');
       }
@@ -5986,6 +6123,7 @@
 
     // Usa o MESMO atalho da extensão; não abre Status nem salva nada pelo robô.
     const solicitadoEm = Date.now();
+    crfAtualizar(x=>({...x,autorizacao:{nfKey,execucao:x.id,em:solicitadoEm}}));
     window.dispatchEvent(new KeyboardEvent('keydown', {
       key: 'A', code: 'KeyA', shiftKey: true, bubbles: true, cancelable: true,
     }));
@@ -6479,23 +6617,30 @@
     const filaAtiva = estado.executando && estado.indiceAtual < estado.fila.length;
     const nomes = nomesDisponiveisCompradores();
     const selecao = lerSelecaoCompradores();
+    const ignorados = new Set(lerIgnoradosCrf().map(normalizarComparacao));
     const selecionados = new Set(selecao.nomes.map(normalizarComparacao));
     const todos = selecao.modo === 'todos';
     const resumo = painel.querySelector('[data-rln="compradores-resumo"]');
     const textoResumo = todos
-      ? '👥 Compradores para lançar — todos'
-      : `👥 Compradores para lançar — ${selecao.nomes.length} selecionado(s)`;
+      ? `👥 Compradores para lançar — ${nomes.filter(compradorEstaSelecionado).length}/${nomes.length} permitidos`
+      : `👥 Compradores para lançar — ${nomes.filter(compradorEstaSelecionado).length} selecionado(s) e permitido(s)`;
     if (resumo && resumo.textContent !== textoResumo) resumo.textContent = textoResumo;
     const listaCompradores = painel.querySelector('[data-rln="compradores-lista"]');
     if (listaCompradores) {
       const html = nomes.map(nome => `<label><input type="checkbox" data-rln-comprador="${escaparHtml(nome)}"
-        ${todos || selecionados.has(normalizarComparacao(nome)) ? 'checked' : ''} ${filaAtiva ? 'disabled' : ''}>
-        <span>${escaparHtml(nome)}</span></label>`).join('')
+        ${!ignorados.has(normalizarComparacao(nome)) && (todos || selecionados.has(normalizarComparacao(nome))) ? 'checked' : ''} ${filaAtiva || ignorados.has(normalizarComparacao(nome)) ? 'disabled' : ''}>
+        <span>${escaparHtml(nome)}${ignorados.has(normalizarComparacao(nome)) ? ' (ignorado)' : ''}</span></label>`).join('')
         || '<small>Abra a consulta com a extensão Comprador ativa para carregar os nomes.</small>';
       if (listaCompradores.dataset.rlnAssinatura !== html) {
         listaCompradores.innerHTML = html;
         listaCompradores.dataset.rlnAssinatura = html;
       }
+    }
+    const listaIgnorados = painel.querySelector('[data-rln="compradores-ignorados"]');
+    if (listaIgnorados) {
+      const opcoes = new Map([...nomes,...lerIgnoradosCrf()].map(n => [normalizarComparacao(n),n]));
+      const html = [...opcoes.values()].sort((a,b)=>a.localeCompare(b,'pt-BR')).map(n => `<label><input type="checkbox" data-rln-ignorado="${escaparHtml(n)}" ${ignorados.has(normalizarComparacao(n))?'checked':''} ${filaAtiva?'disabled':''}><span>${escaparHtml(n)}</span></label>`).join('');
+      if (listaIgnorados.dataset.rlnAssinatura !== html) { listaIgnorados.innerHTML=html; listaIgnorados.dataset.rlnAssinatura=html; }
     }
     for (const chave of ['compradores-todos', 'compradores-nenhum']) {
       const botao = painel.querySelector(`[data-rln="${chave}"]`);
@@ -6527,7 +6672,7 @@
         const opcoes = `<option value="" disabled ${!valorSelect ? 'selected' : ''}>${escaparHtml(item.tipos.map(x => TIPOS_DIVERGENCIA[x]).join(' / '))}</option>`
           + Object.entries(TIPOS_DIVERGENCIA).map(([tipo, rotulo]) =>
             `<option value="${tipo}" ${tipo === valorSelect ? 'selected' : ''}>${escaparHtml(rotulo)}</option>`).join('');
-        return `<div class="rln-relatorio-item"><b>NF ${escaparHtml(item.numero || item.nfKey)} · ${escaparHtml(item.comprador || 'sem comprador')}</b>`
+        return `<div class="rln-relatorio-item"><b>NF ${escaparHtml(crfNumeroRelatorio(item))} · ${escaparHtml(item.comprador || 'sem comprador')}</b>`
           + `<select data-rln-tipo="${escaparHtml(item.nfKey)}">${opcoes}</select>`
           + `<button type="button" title="Retirar somente deste relatório" data-rln-excluir="${escaparHtml(item.nfKey)}">×</button></div>`;
       }).join('') || '<small>Nenhuma divergência deste comprador.</small>';
@@ -6675,7 +6820,7 @@
     const ajustes = lerAjustes();
     painel.querySelector('[data-rln="auto-aprovar"]').checked = ajustes.autoAprovacaoDivergencias;
     painel.querySelector('[data-rln="auto-abortar"]').checked = ajustes.autoAbortar;
-    painel.querySelector('[data-rln="pedidos-antigos"]').checked = ajustes.priorizarPedidosAntigos;
+    painel.querySelector('[data-rln="pedidos-antigos"]').value = ajustes.modoPedidosCRF;
     painel.querySelector('[data-rln="pular-tecnica"]').checked = ajustes.pularFalhasPesquisaPedidos;
     const lista = painel.querySelector('[data-rln="lista"]');
     const htmlLista = estado.fila.map((nota, indice) => {
@@ -6758,6 +6903,10 @@
               <button type="button" data-rln="compradores-nenhum">Desmarcar todos</button>
             </div>
             <div class="rln-compradores-lista" data-rln="compradores-lista"></div>
+            <details style="margin-top:8px"><summary>Ignorar compradores permanentemente</summary>
+              <small>Uma NF mista entra se tiver outro comprador ativo, permitido e selecionado. Todos não desfaz as exclusões.</small>
+              <div class="rln-compradores-lista" data-rln="compradores-ignorados"></div>
+            </details>
           </div>
         </details>
         <!-- FILA JSON DE CHAVES — CTRL + F: FILA JSON DE CHAVES -->
@@ -6789,9 +6938,8 @@
             <input data-rln="auto-abortar" type="checkbox" ${ajustes.autoAbortar ? 'checked' : ''}>
             <span>AutoAbortar</span>
           </label>
-          <label class="rln-opcao-auto rln-opcao-ordem-pedidos" title="Marcado: mais antigos primeiro. Desmarcado: mais novos primeiro. Vale para a próxima pesquisa e permanece salvo no navegador.">
-            <input data-rln="pedidos-antigos" type="checkbox" ${ajustes.priorizarPedidosAntigos ? 'checked' : ''}>
-            <span>Ped. +anti</span>
+          <label class="rln-opcao-auto rln-opcao-ordem-pedidos" title="Melhor: cobertura e preço; antigo/novo: ordem cronológica.">
+            <span>Pedidos</span><select data-rln="pedidos-antigos"><option value="melhor">Melhor</option><option value="antigo">+ antigo</option><option value="novo">+ novo</option></select>
           </label>
           <label class="rln-opcao-auto rln-opcao-pular-tecnica" title="AutoAbortar de falhas técnicas de pedidos: adia a NF, inclusive falha de vínculo/desvínculo e janela fechada, sem divergência nem memória. Independente de AutoAbortar. Protege janelas não identificadas.">
             <input data-rln="pular-tecnica" type="checkbox" ${ajustes.pularFalhasPesquisaPedidos ? 'checked' : ''}>
@@ -7068,6 +7216,11 @@
       if (lerEstado().executando && lerEstado().indiceAtual < lerEstado().fila.length) return;
       mudarSelecaoComprador(alvo.getAttribute('data-rln-comprador') || '', alvo.checked);
     });
+    raiz.querySelector('[data-rln="compradores-ignorados"]').addEventListener('change', evento => {
+      const alvo = evento.target.closest('[data-rln-ignorado]');
+      if (!alvo || (lerEstado().executando && lerEstado().indiceAtual < lerEstado().fila.length)) return;
+      mudarIgnoradoCrf(alvo.getAttribute('data-rln-ignorado'), alvo.checked);
+    });
     raiz.querySelector('[data-rln="relatorio-comprador"]').addEventListener('change', () => atualizarPainel());
     raiz.querySelector('[data-rln="relatorio-itens"]').addEventListener('change', evento => {
       const alvo = evento.target.closest('[data-rln-tipo]');
@@ -7132,10 +7285,9 @@
         : 'AutoAprovar desativado (preferência salva).', 'info');
     });
     raiz.querySelector('[data-rln="pedidos-antigos"]').addEventListener('change', (evento) => {
-      salvarAjustes({ priorizarPedidosAntigos: evento.target.checked });
-      registrar(evento.target.checked
-        ? 'Pedidos: mais antigos primeiro (preferência salva; próxima pesquisa).'
-        : 'Pedidos: mais novos primeiro (preferência salva; próxima pesquisa).', 'info');
+      const modo=evento.target.value;
+      salvarAjustes({modoPedidosCRF:modo,priorizarPedidosAntigos:modo!=='novo'});
+      registrar(`Pedidos: ${modo} (próxima pesquisa).`,'info');
     });
     raiz.querySelector('[data-rln="pular-tecnica"]').addEventListener('change', (evento) => {
       salvarAjustes({ pularFalhasPesquisaPedidos: evento.target.checked });
@@ -7193,7 +7345,7 @@
 
     window.addEventListener('storage', (evento) => {
       if ([CHAVE_ESTADO, CHAVE_AJUSTES, CHAVE_VERIFICADAS, CHAVE_JSON_CONSULTADAS, CHAVE_JSON_LANCADAS,
-        CHAVE_CATALOGO_COMPRADORES, CHAVE_SELECAO_COMPRADORES, CHAVE_RELATORIO_DIVERGENCIAS].includes(evento.key)) {
+        CHAVE_CATALOGO_COMPRADORES, CHAVE_SELECAO_COMPRADORES, CHAVE_IGNORADOS_COMPRADORES, CHAVE_SETORES_CRF, CHAVE_RELATORIO_DIVERGENCIAS].includes(evento.key)) {
         atualizarPainel();
         atualizarMarcacoesDaGrade();
         if (evento.key === CHAVE_ESTADO) window.setTimeout(monitorar, 80);
