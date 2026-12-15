@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Robô Lançador de Notas — Bluesoft
 // @namespace    https://erp.bluesoft.com.br/
-// @version      0.5.40
+// @version      0.5.45
 // @description  CRF: catálogo dinâmico, compradores ignorados persistentes e cache SEFAZ; preserva fluxo e memórias.
 // @author       Elias + ChatGPT
 // @match        https://erp.bluesoft.com.br/*
@@ -11,7 +11,7 @@
 // @require      https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js
 // @grant        none
 // ==/UserScript==
-// Robo_Lancador/Bluesoft_Robo_Lancador_v0.5.40.user.js
+// Robo_Lancador/Bluesoft_Robo_Lancador_v0.5.45.user.js
 
 (function () {
   'use strict';
@@ -51,12 +51,12 @@
   // Use Ctrl + F e procure por: AJUSTES VISUAIS RÁPIDOS
   const AJUSTES_VISUAIS_RAPIDOS = {
     larguraPainel: 360,
-    tamanhoMinimizado: 32,
+    tamanhoMinimizado: 27,
     distanciaDireita: 12,
     distanciaInferior: 72,
   };
 
-  const VERSAO = '0.5.40';
+  const VERSAO = '0.5.45';
   const URL_CONSULTA = '/flex/operacao/consultaErrosImportacaoNfe/index.action';
   const URL_RECEBIMENTO = '/flex/comercial/recebimentoMercadorias/prosseguirComRecebimento.action';
   const URL_DIVERGENCIA_FINANCEIRA = '/flex/erp-app/areas/operacao/recebimento/divergencia-financeira/divergencia-financeira.index.jsp';
@@ -248,6 +248,8 @@
 
   let painel = null;
   let janelaNota = null;
+  let fechamentoAdiamentoTecnico = null;
+  const TEMPO_FECHAMENTO_ADIAMENTO_MS = 3000;
   let monitorOcupado = false;
   // Resultado transitório, nunca reutilizado por outra fila/nota ou após uma pausa.
   let preCadastroEmCurso = null;
@@ -1483,7 +1485,8 @@
 
   function registrosDoCompradorRelatorio(comprador) {
     return registrosDoRelatorio().filter(item =>
-      comprador === '__todos__' || nomesEmComprador(item.comprador).some(nome => normalizarComparacao(nome) === normalizarComparacao(comprador)));
+      comprador === '__todos__' || (nomesEmComprador(item.comprador).some(nome => normalizarComparacao(nome) === normalizarComparacao(comprador)) &&
+        (item.tipos.some(t=>t!=='custo_preco')||item.crfContagens?.grupos?.custo_preco?.fonte!=='confronto e cadastro do produto na execução'||(item.crfContagens.grupos.custo_preco.porComprador[normalizarComparacao(comprador)]||[]).length>0)));
   }
 
   // CRF 0.5.38: custo pode apresentar o produto principal, enquanto a NF
@@ -1526,7 +1529,7 @@
     return null;
   }
 
-  function crfContagens(nota,r) {
+  function crfContagensLegadas(nota,r) {
     try {
       const mapa=JSON.parse(localStorage.getItem('bsa:compradores-por-nf:local:v2')||'null');
       const reg=mapa?.registros?.[r.nfKey];
@@ -1554,6 +1557,38 @@
       }
       return {total:validado.total,grupos};
     }catch(_){return null;}
+  }
+
+  // CRF 0.5.42 — evidência de custo capturada na própria execução, não no cache da NF.
+  function crfContagens(nota,r) {
+    const legado=crfContagensLegadas(nota,r);
+    const blocos=r.bloqueios.filter(b=>b.tipo==='custo_preco');
+    if(!blocos.some(b=>b.itens?.some(i=>Object.hasOwn(i,'atribuicaoCusto'))))return legado;
+    const g={global:[],porComprador:{},incerto:false,naoAtribuidos:[],fonte:'confronto e cadastro do produto na execução'};
+    const totais=new Set();
+    if(Number.isSafeInteger(r.totalFaturados)&&r.totalFaturados>0)totais.add(r.totalFaturados);
+    const linhas=new Map(), pendentes=new Map();
+    for(const b of blocos)for(const i of b.itens||[]){
+      const a=i.atribuicaoCusto;
+      const chave=JSON.stringify([i.produtoKey,normalizarComparacao(i.descricao)]);
+      if(a?.ok===true&&String(a.nfKey)===String(r.nfKey)&&Number.isSafeInteger(a.total)&&a.total>0&&Number.isSafeInteger(a.indice)&&a.indice>0&&a.indice<=a.total&&codigoCadastroPreValido(a.produtoNf)&&normalizarComparacao(a.comprador)&&nomesEmComprador(nota.comprador).some(n=>normalizarComparacao(n)===normalizarComparacao(a.comprador))){
+        totais.add(a.total);
+        const k=String(a.indice), anterior=linhas.get(k);
+        if(anterior&&!anterior.conflito&&(anterior.chave!==chave||anterior.a.produtoNf!==a.produtoNf||normalizarComparacao(anterior.a.comprador)!==normalizarComparacao(a.comprador))) {
+          pendentes.set(anterior.chave,anterior.i);pendentes.set(chave,i);linhas.set(k,{conflito:true});
+        }else if(anterior?.conflito){pendentes.set(chave,i);}
+        else linhas.set(k,{chave,a,i});
+      }else pendentes.set(chave,i);
+    }
+    const total=totais.size===1?[...totais][0]:null;
+    for(const [k,l] of linhas){
+      if(l.conflito)continue;
+      if(!total||pendentes.has(l.chave)){pendentes.set(l.chave,l.i);continue;}
+      g.global.push(k);const n=normalizarComparacao(l.a.comprador);(g.porComprador[n]||=[]).push(k);
+    }
+    g.naoAtribuidos=[...pendentes.values()].map(i=>({codigo:i.produtoKey,descricao:i.descricao,motivo:i.atribuicaoCusto?.motivo||'Identidade/contagem não confirmada'}));
+    g.incerto=g.naoAtribuidos.length>0||!total;
+    return {total:total||legado?.total||null,grupos:{...legado?.grupos,custo_preco:g}};
   }
 
   // CRF: contagem por linha faturada, inclusive nos abortos nativos sem varredura.
@@ -1622,6 +1657,10 @@
             if(resumo.semPedido && resumo.total) return [`Produtos sem pedido${sufixo} (${resumo.semPedido}/${resumo.total})${nomesEmComprador(item.comprador).length>1?' — total da NF':''}`];
             return [`Produtos sem pedido${sufixo} (contagem a conferir)`];
           }
+          if(tipo==='custo_preco' && g?.fonte==='confronto e cadastro do produto na execução') {
+            const qtd=g.porComprador[n]?.length||0;
+            return qtd&&c.total?[`${label} (${qtd}/${c.total})`]:[];
+          }
           if(!g)return [label];
           if(g.incerto)return [label+' (atribuição/contagem a conferir)'];
           const qtd=g.porComprador[n]?.length||0;
@@ -1632,6 +1671,15 @@
       }).filter(Boolean);
       return linhas.length?`*Divergências - ${nome}*\n${linhas.join('\n')}`:'';
     }).filter(Boolean);
+    if(comprador==='__todos__') {
+      const pendentes=registrosDoRelatorio().filter(i=>i.tipos.includes('custo_preco')).flatMap(i=>{
+        const g=i.crfContagens?.grupos?.custo_preco;
+        if(g?.fonte!=='confronto e cadastro do produto na execução'||!g.incerto)return [];
+        const itens=g.naoAtribuidos||[];
+        return [`NF nº ${crfNumeroRelatorio(i)} - Bloqueio de custo/preço (atribuição a conferir${itens.length?'; '+itens.map(x=>`${x.codigo} - ${x.descricao}`).join('; '):''})`];
+      });
+      if(pendentes.length)grupos.push('*Bloqueios de custo/preço sem atribuição confirmada*\n'+pendentes.join('\n'));
+    }
     return grupos.join('\n\n');
   }
 
@@ -3950,7 +3998,7 @@
   function etapaSeguraParaRetomar(estado) {
     if (estado.liberacaoRomaneioId) return 'aguardando_fechamento_romaneio';
     const anterior = estado.etapaAntesPausa || '';
-    if (estado.etapa === 'pausa_tecnica_pedidos' || estado.etapa === 'pausa_seguranca_adiamento') {
+    if (etapaTecnicaAdiavel(estado.etapa) || estado.etapa === 'pausa_seguranca_adiamento') {
       if (anterior === 'proxima_nota' || anterior === 'repetir_abertura' || anterior === 'fila_mapeada') return anterior;
       return anterior || 'retomado_usuario';
     }
@@ -4037,7 +4085,7 @@
 
     const estado = lerEstado();
     if (!estado.fila.length || estado.indiceAtual >= estado.fila.length) return;
-    if (estado.pausado && etapaTecnicaDePedidos(estado.etapa) && podeAdiarFalhaTecnicaPedidos()) {
+    if (estado.pausado && etapaTecnicaAdiavel(estado.etapa) && podeAdiarFalhaTecnicaPedidos()) {
       if (paginaAtual() === 'consulta' && estado.controladorId !== ABA_ID) salvarEstado({ ...estado, controladorId: ABA_ID });
       // Na janela da nota o controlador observará a mesma pausa e a opção ativa.
       // Não reinicia o watchdog nem repete a ação de recuperação.
@@ -4591,12 +4639,17 @@
   // V0.5.27: o mesmo checkbox governa TODAS as pausas técnicas de pedidos.
   // A janela da nota sinaliza a falha; só a consulta controladora avança.
   // Isso impede que uma chamada aninhada em um handler finalize a próxima NF.
-  function etapaTecnicaDePedidos(etapa) {
+  function etapaTecnicaAdiavel(etapa) {
     return ['pausa_tecnica_pedidos', 'correcao_direta_pedidos_insegura',
       'pedido_unico_identidade_divergente', 'pedido_unico_inacessivel',
       'pedido_unico_local_ambiguo', 'pedido_unico_local_nao_persistiu',
       'pedido_unico_erro_local', 'pedido_unico_marcacao_nao_persistiu',
-      'pedido_unico_erro_marcacao'].includes(etapa);
+      'pedido_unico_erro_marcacao', 'pedido_busca_inconclusiva',
+      'extensao_pedidos_incompativel', 'extensao_financeira_sem_resposta',
+      'extensao_financeira_incompativel', 'financeiro_opcao_ausente',
+      'falha_tecnica_totalizacao', 'falha_tecnica_custo',
+      'extensao_divergencias_ausente', 'varredura_tecnica_encerrada',
+      'erro_interno_robo'].includes(etapa);
   }
 
   function pausarFalhaTecnicaPedidos(mensagem) {
@@ -4620,6 +4673,7 @@
   function bloquearAdiamentoTecnico(estado, motivo) {
     // Não drenar a fila inteira se um popup antigo permanecer aberto ou
     // se o navegador não permitir confirmar/fechar a janela controlada.
+    fechamentoAdiamentoTecnico = null;
     salvarEstado({ ...estado, etapa: 'pausa_seguranca_adiamento', pausado: true,
       mensagem: `${estado.mensagem} Adiamento não realizado: ${motivo} Feche ou confira a janela do robô antes de retomar.` });
     registrar(`Adiamento técnico bloqueado por segurança: ${motivo}`, 'aviso');
@@ -4628,11 +4682,17 @@
 
   function adiarFalhaTecnicaPeloControlador(estado = lerEstado()) {
     if (paginaAtual() !== 'consulta' || !podeAdiarFalhaTecnicaPedidos() ||
-        !estado.executando || !estado.pausado || !etapaTecnicaDePedidos(estado.etapa) ||
+        !estado.executando || !estado.pausado || !etapaTecnicaAdiavel(estado.etapa) ||
         estado.modoExecucao !== 'lancar' || estado.controladorId !== ABA_ID) return false;
     const nota = notaAtual(estado);
     const nf = somenteNumeros(nota?.nfKey);
-    if (!nf || somenteNumeros(estado.nfKeyAtual) !== nf || estado.liberacaoRomaneioId ||
+    const exec = crfExecAtual(estado, nota);
+    // Nunca pular uma operação final/varredura possivelmente em andamento.
+    if (estado.liberacaoRomaneioId || exec?.autorizacao || estado.ultimaTela === 'final_romaneio' ||
+        (exec?.pedidoVarredura && estado.etapa !== 'varredura_tecnica_encerrada')) {
+      return bloquearAdiamentoTecnico(estado, 'Há uma liberação ou varredura que precisa ser conferida antes de fechar a janela.');
+    }
+    if (!nf || somenteNumeros(estado.nfKeyAtual) !== nf ||
         /a janela anterior continua aberta/i.test(normalizarComparacao(estado.mensagem))) {
       return bloquearAdiamentoTecnico(estado, 'A NF atual não é a proprietária comprovada da operação de pedidos.');
     }
@@ -4655,12 +4715,24 @@
         const nfUrl = somenteNumeros(url.searchParams.get('nfKey') || url.searchParams.get('notaFiscalKey'));
         // Identidade persistente da janela, ou URL se o registro não existe.
         // Não clicamos nem aprovamos nada no popup; somente encerramos a tentativa.
-        if (id?.nfKey ? somenteNumeros(id.nfKey) !== nf : nfUrl !== nf) {
+        if ((id?.nfKey && somenteNumeros(id.nfKey) !== nf) || (nfUrl && nfUrl !== nf) ||
+            (!id?.nfKey && nfUrl !== nf)) {
           return bloquearAdiamentoTecnico(estado, 'A janela rastreada pertence a outra NF ou não tem identidade confirmada.');
         }
         if (!podeAdiarFalhaTecnicaPedidos()) return false;
-        popup.close();
-        if (!popup.closed) return bloquearAdiamentoTecnico(estado, 'O navegador não confirmou o fechamento da janela.');
+        // close() pode concluir de forma assíncrona. Não repetir cliques nem
+        // avançar a fila até que o fechamento da janela seja confirmado.
+        const tentativa = fechamentoAdiamentoTecnico;
+        if (!tentativa || tentativa.popup !== popup || tentativa.nf !== nf || tentativa.indice !== estado.indiceAtual) {
+          fechamentoAdiamentoTecnico = { popup, nf, indice: estado.indiceAtual, desde: Date.now() };
+          popup.close();
+        }
+        if (!popup.closed) {
+          if (Date.now() - fechamentoAdiamentoTecnico.desde >= TEMPO_FECHAMENTO_ADIAMENTO_MS) {
+            return bloquearAdiamentoTecnico(estado, 'O navegador não confirmou o fechamento da janela após 3 segundos.');
+          }
+          return true;
+        }
       }
     } catch (erro) {
       return bloquearAdiamentoTecnico(estado, `Não consegui confirmar/fechar a janela: ${erro.message || erro}`);
@@ -4668,12 +4740,14 @@
     // Releitura após fechar: não consome duas notas se o estado tiver mudado.
     const atual = lerEstado();
     if (atual.indiceAtual !== estado.indiceAtual || somenteNumeros(notaAtual(atual)?.nfKey) !== nf ||
-        !atual.executando || !atual.pausado || !etapaTecnicaDePedidos(atual.etapa) ||
+        !atual.executando || !atual.pausado || !etapaTecnicaAdiavel(atual.etapa) ||
         atual.controladorId !== ABA_ID) return true;
     if (!podeAdiarFalhaTecnicaPedidos()) return false;
     janelaNota = null;
-    const detalhe = normalizarTexto(notaAtual(atual)?.detalheStatus || atual.mensagem);
-    finalizarNotaAtual('adiada_tecnica', `Adiada para revisão futura (falha técnica de pedidos): ${detalhe}`, { marcarVerificada: false });
+    fechamentoAdiamentoTecnico = null;
+    const detalhe = normalizarTexto(atual.etapa === 'pausa_tecnica_pedidos'
+      ? (notaAtual(atual)?.detalheStatus || atual.mensagem) : atual.mensagem);
+    finalizarNotaAtual('adiada_tecnica', `Adiada para revisão futura (falha técnica): ${detalhe}`, { marcarVerificada: false, falhaTecnica: true });
     return true;
   }
 
@@ -5411,6 +5485,32 @@
     return true;
   }
 
+  // CRF 0.5.43: seleção manual real não é ausência de pedido nem prova comercial.
+  // Preserva a escolha do usuário e entrega a validação ao fluxo nativo.
+  function validarMarcacaoManualCRF(analise, selecionados, radios) {
+    if (analise.dataset.bsaProtocoloPedidos !== '2' || analise.dataset.finalizado !== '1') return 'Resultado manual não finalizado pelo protocolo CRF.';
+    if (!selecionados.length) return 'Nenhum pedido está efetivamente marcado.';
+    const valores = selecionados.map(c => String(c.value || ''));
+    if (analise.dataset.quantidadeSelecionados !== String(selecionados.length) ||
+        analise.dataset.pedidosSelecionados !== valores.join(',')) return 'A marcação atual difere da seleção manual registrada pela extensão.';
+    const lojas = new Set();
+    const chaves = new Set();
+    for (const c of selecionados) {
+      if (!c.checked || c.type !== 'checkbox' || c.disabled || !elementoVisivel(c) || c.dataset.bsaIgnorado === '1') return 'Há pedido marcado indisponível ou ignorado.';
+      const partes = String(c.value).split('|');
+      if (partes.length < 4 || !partes.slice(0,4).every(x => /^\d+$/.test(x) && Number(x)>0)) return 'Identidade do pedido, entrega, loja ou tipo não confirmada.';
+      const chave = partes.slice(0,4).join('|');
+      if (chaves.has(chave)) return 'Pedido/entrega duplicado na seleção.';
+      chaves.add(chave); lojas.add(partes[2]);
+    }
+    if (lojas.size !== 1) return 'Pedidos marcados para lojas diferentes.';
+    if (radios.length) {
+      const marcados = radios.filter(r => r.checked);
+      if (marcados.length !== 1 || marcados[0].disabled || !lojas.has(String(marcados[0].value))) return 'Confirme o local de entrega selecionado.';
+    }
+    return '';
+  }
+
   function tratarSelecaoPedidos() {
     if (!conferirRetornoASelecaoAposCorrecao()) return;
     const estadoSelecao = lerEstado();
@@ -5433,7 +5533,7 @@
       return;
     }
 
-    if(analise.dataset.crfProtocolo!=='2'){pausarAutomacao('Instale extensão CRF 1.0.16. Seleção não autorizada.');return;}
+    if(analise.dataset.crfProtocolo!=='2'){pausarAutomacao('Extensão de pedidos com protocolo incompatível. Seleção não autorizada.', 'extensao_pedidos_incompativel');return;}
     const tipo = normalizarComparacao(analise.dataset.tipo || '');
     const mensagem = normalizarTexto(analise.textContent);
     const nfEsperada = somenteNumeros(notaSelecao.nfKey);
@@ -5515,12 +5615,26 @@
         if (vincularPedidoUnicoComMarcadorManual(analise, checkboxes, botao)) return;
       }
 
-      // Com vários pedidos, preservamos a análise da outra extensão e
-      // nunca arriscamos selecionar qualquer pedido aleatoriamente.
-      pausarAutomacao(
-        `A extensão detectou seleção manual com ${checkboxes.length} pedido(s) disponível(is): ${mensagem || 'confira a seleção antes de continuar'}.`,
-        'selecao_manual_pedidos',
-      );
+      // Uma escolha manual efetivamente marcada é válida para TENTAR o
+      // vínculo nativo; não presumimos compatibilidade comercial.
+      const chaveManual = `${notaSelecao.nfKey}:pedidos:vincular`;
+      if (lerEstado().acaoAtual === chaveManual) {
+        solicitarAcao(chaveManual, 'selecao_pedidos', 'Vínculo manual solicitado; aguardando confirmação nativa.', botao);
+        return;
+      }
+      const radiosManuais = Array.from(document.querySelectorAll('#formPedidos input[type="radio"][name="localEntregaKey"]'));
+      const erroManual = validarMarcacaoManualCRF(analise, selecionados, radiosManuais);
+      if (erroManual) {
+        pausarAutomacao(`${erroManual} Confira os pedidos e, se necessário, clique em Vincular pedido(s) no ERP; depois use Retomar.`, 'selecao_manual_pedidos');
+        return;
+      }
+      if (!botaoPronto(botao)) return;
+      const assinaturaManual = [nfEsperada, valoresSelecionados, ...radiosManuais.map(r=>`${r.value}:${r.checked}:${r.disabled}`)].join('|');
+      if (!ficouEstavel('selecao_manual_pronta', assinaturaManual, 850)) return;
+      // Nunca reaproveitar prova automática anterior como prova desta seleção.
+      if (crfExecAtual()?.selecao) crfAtualizar(r=>({...r,selecao:null}));
+      solicitarAcao(chaveManual, 'selecao_pedidos',
+        `Seleção manual conferida (${selecionados.length} pedido(s)): ${selecionados.map(c=>c.value.split('|')[0]).join(', ')}. Vinculando para validação nativa.`, botao);
       return;
     }
 
@@ -5594,6 +5708,75 @@
   // A ausência inicial de vínculo não prova ausência de pedidos. Uma página
   // inalterada após um clique tampouco prova que a busca foi executada.
   let crfFormOrigemBuscaOutros = null;
+  // CRF 0.5.45: toast transitório da busca nativa. Nunca usar texto solto
+  // da página nem reaproveitar aviso visível antes do clique.
+  const CRF_AVISOS_BUSCA_OUTROS = '.toast-message, .toast, .toast-body, #toast-container > div, .noty_body, .noty_text, .noty_bar, .ui-pnotify-text, .ui-pnotify, .gritter-item, .jGrowl-notification, .notification, .notification-message, .notificacao, [data-notify="message"], [role="alert"], [role="status"], .alert, .errorBox li, .ui-state-error';
+  let crfCapturaBuscaOutros = null;
+  function crfAvisoNegativoBuscaOutros(texto) {
+    const t = normalizarComparacao(texto).replace(/^(?:atencao|aviso|informacao|erro)\s*[:!.-]?\s+/, '').replace(/^[×✕✖]\s*|\s*[×✕✖]$/g, '').trim();
+    return /^(?:nenhum pedido (?:foi encontrado|encontrado|disponivel)|nenhum pedido|nao (?:ha|existem?|tem) pedidos?(?: disponiveis?)?|nao (?:foi encontrado nenhum pedido|foram encontrados pedidos|foram encontrados nenhum pedido|foram encontrados pedidos disponiveis))(?: para (?:esta|a) (?:nota fiscal|nf))?[.!]?$/.test(t);
+  }
+  function crfAvisosVisiveisBuscaOutros() {
+    const mapa = new Map();
+    for (const el of document.querySelectorAll(CRF_AVISOS_BUSCA_OUTROS)) {
+      if (painel && painel.contains(el)) continue;
+      if (!elementoVisivel(el)) continue;
+      const t = normalizarTexto(el.textContent);
+      if (crfAvisoNegativoBuscaOutros(t)) mapa.set(el,t);
+    }
+    return mapa;
+  }
+  function crfEncerrarCapturaBuscaOutros(c = crfCapturaBuscaOutros) {
+    if (!c) return;
+    c.observador?.disconnect();
+    if (crfCapturaBuscaOutros === c) crfCapturaBuscaOutros = null;
+  }
+  function crfContextoCapturaBuscaOutros(c, estado) {
+    return !!c && estado.executando && !estado.pausado &&
+      somenteNumeros(notaAtual(estado)?.nfKey) === c.origem.nf &&
+      crfExecAtual(estado)?.id === c.origem.execucao &&
+      estado.acaoAtual === `${c.origem.nf}:pedidos:buscar_outros` &&
+      estado.acaoDocumentoId === c.origem.documento &&
+      Number(estado.acaoSolicitadaEm || 0) >= c.origem.em &&
+      Date.now() - Number(estado.acaoSolicitadaEm || 0) <= TEMPO_MAXIMO_CORRECAO_PEDIDOS;
+  }
+  function crfCapturarAvisoBuscaOutros(c = crfCapturaBuscaOutros) {
+    if (!c || c.aviso) return;
+    const estado = lerEstado();
+    if (!crfContextoCapturaBuscaOutros(c,estado)) { crfEncerrarCapturaBuscaOutros(c); return; }
+    const form = document.querySelector('#formExibePedidos');
+    if (!form || nfKeyDaPagina() !== c.origem.nf ||
+      somenteNumeros(form.querySelector('input[name="nfKey"], input[name="notaFiscalKey"]')?.value) !== c.origem.nf ||
+      form.querySelector('input[name="conversationId"]')?.value !== c.origem.cid) return;
+    const novos = crfAvisosVisiveisBuscaOutros();
+    for (const [el,t] of novos) {
+      if (c.anteriores.get(el) !== t) { c.aviso = {texto:t,em:Date.now()}; break; }
+    }
+    c.anteriores = novos;
+    if (c.aviso) c.observador?.disconnect(); // guardar prova mesmo depois que o toast desaparecer
+  }
+  function crfIniciarCapturaBuscaOutros(origem) {
+    crfEncerrarCapturaBuscaOutros();
+    const c = {origem,anteriores:crfAvisosVisiveisBuscaOutros(),aviso:null,observador:null};
+    crfCapturaBuscaOutros = c;
+    c.observador = new MutationObserver(() => crfCapturarAvisoBuscaOutros(c));
+    c.observador.observe(document.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['class','style','hidden','aria-hidden','role']});
+    window.setTimeout(() => crfEncerrarCapturaBuscaOutros(c),TEMPO_MAXIMO_CORRECAO_PEDIDOS+5000);
+    return c;
+  }
+  function crfAvisoConfirmadoBuscaOutros(origem, estado) {
+    const c = crfCapturaBuscaOutros;
+    if (!c || !origem || c.origem.em !== origem.em || c.origem.cid !== origem.cid ||
+      c.origem.nf !== origem.nf || c.origem.execucao !== origem.execucao ||
+      c.origem.documento !== origem.documento || !crfContextoCapturaBuscaOutros(c,estado)) return '';
+    crfCapturarAvisoBuscaOutros(c);
+    return c.aviso?.texto || '';
+  }
+  function crfBuscaOutrosExpirou(estado, agora = Date.now()) {
+    return /:pedidos:buscar_outros$/.test(estado.acaoAtual || '') &&
+      Number(estado.acaoSolicitadaEm || 0) > 0 && agora - Number(estado.acaoSolicitadaEm) >= TEMPO_MAXIMO_CORRECAO_PEDIDOS;
+  }
+
   function crfRetornoVazioBuscaOutros(origem, atual) {
     if (!origem || origem.nf !== atual.nf || !origem.cid || origem.cid !== atual.cid ||
         !origem.execucao || origem.execucao !== atual.execucao || !atual.estruturaVazia ||
@@ -5642,10 +5825,13 @@
         Number(estado.acaoSolicitadaEm || 0) >= Number(origem?.em || 0),
       formularioSubstituido:!!crfFormOrigemBuscaOutros && crfFormOrigemBuscaOutros !== form && !crfFormOrigemBuscaOutros.isConnected};
     const retornoVazio = crfRetornoVazioBuscaOutros(origem, atual);
-    if (!ficouEstavel(`pedidos_sem_vinculo:${nf}`, `${nf}|${cid}|${titulo}|${erro}|${fatal}|${!!botao}|${botao?.disabled}|${estado.acaoAtual}|${retornoVazio}`, 1800)) return;
-    if (fatal || (erro && !negativa)) { pausarFalhaTecnicaPedidos(`Erro ao consultar pedidos: ${fatal || erro}`); return; }
-    if (negativa || retornoVazio) {
-      registrar(negativa ? 'Bluesoft informou que nenhum pedido foi encontrado.' :
+    const estruturaAviso = titulo === 'pedidos vinculados' && !!botao && elementoVisivel(botao) && !form.querySelector('#pedidoAtualKey')?.value;
+    const avisoCapturado = estruturaAviso && atual.acaoConfirmada ? crfAvisoConfirmadoBuscaOutros(origem,estado) : '';
+    if (!ficouEstavel(`pedidos_sem_vinculo:${nf}`, `${nf}|${cid}|${titulo}|${erro}|${fatal}|${!!botao}|${botao?.disabled}|${estado.acaoAtual}|${retornoVazio}|${avisoCapturado}`, 1800)) return;
+    if (fatal || (erro && !negativa && !crfAvisoNegativoBuscaOutros(erro))) { pausarFalhaTecnicaPedidos(`Erro ao consultar pedidos: ${fatal || erro}`); return; }
+    if (negativa || avisoCapturado || retornoVazio) {
+      crfEncerrarCapturaBuscaOutros();
+      registrar(avisoCapturado ? `Busca nativa confirmou ausência de pedidos: ${avisoCapturado}` : negativa ? 'Bluesoft informou que nenhum pedido foi encontrado.' :
         'Busca nativa concluída: a Bluesoft retornou Pedidos vinculados sem grade, vínculo ou opção de Prosseguir.', 'info');
       registrarDivergenciaNota('sem_pedido');
       const motivo = 'Sem pedido: Nenhum pedido foi encontrado pela Bluesoft após buscar pedidos disponíveis.';
@@ -5667,7 +5853,10 @@
     const origemNova = {nf,cid,execucao,documento:ABA_ID,origemTempo:performance.timeOrigin,em:Date.now()};
     crfFormOrigemBuscaOutros = form;
     salvarEstado({...estado, tentativas:{...tentativas,[chave]:1,[`${chave}:origem`]:origemNova}});
-    solicitarAcao(acao,'selecao_pedidos','Nenhum vínculo atual; consultando pedidos pelo botão Vincular outros pedidos (uma tentativa).',botao);
+    const captura = crfIniciarCapturaBuscaOutros(origemNova);
+    if (solicitarAcao(acao,'selecao_pedidos','Nenhum vínculo atual; consultando pedidos pelo botão Vincular outros pedidos (uma tentativa).',botao)) {
+      crfCapturarAvisoBuscaOutros(captura);
+    } else crfEncerrarCapturaBuscaOutros(captura);
   }
 
   // CORRECAO_UNICA_PEDIDOS: entrada direta em Pedidos vinculados.
@@ -5788,17 +5977,113 @@
     };
   }
 
+  let crfCustoEmCurso=null;
+  function crfLerBloqueiosCusto() {
+    const tabela=document.querySelector('#formItensBloqueados #tabelaItensBloquedos');
+    const h=[...tabela?.querySelectorAll('thead th')||[]].map(e=>normalizarComparacao(e.textContent));
+    if(JSON.stringify(h)!==JSON.stringify(['codigo','descricao','custo unitario','preco atual','diferenca','percentual de diferenca','percentual maximo permitido']))return [];
+    const linhas=[...tabela.querySelectorAll('tbody tr')];
+    if(!linhas.length||linhas.some(l=>l.cells.length!==7))return [];
+    return linhas.map(l=>({produtoKey:normalizarTexto(l.cells[0].textContent),descricao:normalizarTexto(l.cells[1].textContent),custo:normalizarTexto(l.cells[2].textContent),preco:normalizarTexto(l.cells[3].textContent),diferenca:normalizarTexto(l.cells[4].textContent),percentual:normalizarTexto(l.cells[5].textContent),limite:normalizarTexto(l.cells[6].textContent)}));
+  }
+  function crfAssinaturaCusto(itens) {return JSON.stringify(itens.map(({atribuicaoCusto,...i})=>i));}
+  function crfCatalogoCusto() {
+    const c=JSON.parse(localStorage.getItem('crf:compradores:setores:v1')||'null');
+    if(c?.v!==1||!Number.isFinite(c.coletadoEm)||Date.now()<c.coletadoEm||Date.now()-c.coletadoEm>=3600000||!Array.isArray(c.linhas))throw new Error('Catálogo de setores indisponível ou vencido');
+    return c;
+  }
+  function crfCandidatoCusto(i,linhas) {
+    // Nome exato apenas delimita a consulta; não autoriza atribuição sozinho.
+    const candidatos=linhas.filter(x=>normalizarComparacao(x.descricao)===normalizarComparacao(i.descricao));
+    if(candidatos.length!==1||!codigoCadastroPreValido(candidatos[0].produtoNf))throw new Error('Produto/linha faturada não identificada de forma única');
+    const x=candidatos[0];
+    if(linhas.filter(y=>y.produtoNf===x.produtoNf).length!==1)throw new Error('Mais de uma linha faturada do mesmo produto');
+    return x;
+  }
+  function crfCadastroCusto(doc,codigo) {
+    const principais=[...doc.querySelectorAll('input[id="produtoKey"]')];
+    const principal=principais.length===1?String(principais[0].value).trim():'';
+    if(!codigoCadastroPreValido(principal)||!codigoCadastroPreValido(codigo))throw new Error('Identidade do produto principal não confirmada');
+    const caixas=[];
+    if(principal!==codigo){
+      const id='produtoCaixa_produtoCaixaKey_'+codigo;
+      // Valida apenas a caixa faturada; linhas de outras caixas e modelos vazios não são prova contra ela.
+      const alvo=[...doc.querySelectorAll('#tableCompraCaixa input[name="produtoCaixa.produtoCaixaKey"]')].filter(e=>e.id===id||String(e.value).trim()===codigo);
+      if(alvo.length!==1||alvo[0].id!==id||String(alvo[0].value).trim()!==codigo||!alvo[0].closest('tr'))throw new Error('Identidade da caixa faturada não confirmada: '+codigo);
+      caixas.push(codigo);
+    }
+    const selects=doc.querySelectorAll('#compras_setorCompra');
+    const opcoes=selects.length===1?[...selects[0].querySelectorAll('option[selected]')]:[];
+    const setorKey=opcoes.length===1?String(opcoes[0].value).trim():'';
+    if(!codigoCadastroPreValido(setorKey))throw new Error('Setor do produto não confirmado');
+    return {principal,caixas,setorKey,codigo};
+  }
+  function crfAtribuirCusto(i,linhas,cadastro,catalogo,nota) {
+    if(String(i.produtoKey)!==cadastro.principal&&String(i.produtoKey)!==cadastro.codigo)throw new Error('Código bloqueado não corresponde ao principal ou à caixa faturada');
+    const ids=new Set(cadastro.codigo!==cadastro.principal?[cadastro.codigo]:[cadastro.principal,...cadastro.caixas]);
+    const rel=linhas.filter(x=>ids.has(x.produtoNf));
+    // Descrição exata da tela nativa: nunca associar por aproximação de nome.
+    const candidatos=rel.filter(x=>normalizarComparacao(x.descricao)===normalizarComparacao(i.descricao));
+    if(candidatos.length!==1)throw new Error('Produto/linha faturada não identificada de forma única');
+    const x=candidatos[0];
+    if(linhas.filter(y=>y.produtoNf===x.produtoNf).length!==1)throw new Error('Mais de uma linha faturada do mesmo produto');
+    const setores=catalogo.linhas.filter(s=>String(s.setorKey)===cadastro.setorKey);
+    if(setores.length!==1||setores[0].ativo!==true||!normalizarTexto(setores[0].comprador))throw new Error('Comprador do setor não confirmado');
+    const comprador=normalizarTexto(setores[0].comprador);
+    if(!nomesEmComprador(nota.comprador).some(n=>normalizarComparacao(n)===normalizarComparacao(comprador)))throw new Error('Comprador atual não consta na NF da fila');
+    return {ok:true,nfKey:String(nota.nfKey),total:linhas.length,indice:x.indice,produtoNf:x.produtoNf,produtoPrincipal:cadastro.principal,setorKey:cadastro.setorKey,comprador};
+  }
+  async function crfConsultarBloqueiosCusto(nota,itens,totalEsperado) {
+    const falha=(i,erro)=>({...i,atribuicaoCusto:{ok:false,motivo:String(erro?.message||erro)}});
+    const ctrl=new AbortController(), timer=setTimeout(()=>ctrl.abort(),12000);
+    const get=async(url,accept)=>{
+      const res=await fetch(url,{method:'GET',credentials:'same-origin',cache:'no-store',signal:ctrl.signal,headers:{Accept:accept}});
+      if(!res.ok)throw new Error('HTTP '+res.status);return res;
+    };
+    try {
+      const nfKey=String(nota.nfKey), catalogo=crfCatalogoCusto();
+      const j=await (await get(`/flex//erp-app/areas/operacao/recebimento/confronto-nfe-x-pedido/${encodeURIComponent(nfKey)}.action`,'application/json')).json();
+      const v=interpretarConfrontoCadastroPre(j,nfKey);
+      if(totalEsperado!=null&&v.total!==totalEsperado)throw new Error('Total faturado mudou desde a abertura da NF');
+      const linhas=j.itens.map((x,k)=>({indice:k+1,produtoNf:codigoCadastroPreValido(x.produtoKey)?String(x.produtoKey):null,descricao:normalizarTexto(x.produto||x.produtoDescricao||'')}));
+      const cache=new Map(), saida=[];
+      // Uma consulta por produto faturado candidato, confirmando o vínculo ao código bloqueado.
+      for(const i of itens){
+        try {
+          const candidato=crfCandidatoCusto(i,linhas), codigo=candidato.produtoNf;
+          if(!cache.has(codigo))cache.set(codigo,(async()=>crfCadastroCusto(new DOMParser().parseFromString(await (await get(`/flex/comercial/produto/editar.action?produtoKey=${encodeURIComponent(codigo)}`,'text/html,application/xhtml+xml')).text(),'text/html'),codigo))());
+          const cadastro=await cache.get(codigo);
+          // Reconfirma catálogo antes de publicar a atribuição.
+          const atual=crfCatalogoCusto();
+          if(atual.coletadoEm!==catalogo.coletadoEm)throw new Error('Catálogo de setores mudou durante a consulta');
+          saida.push({...i,atribuicaoCusto:crfAtribuirCusto(i,linhas,cadastro,atual,nota)});
+        }catch(e){saida.push(falha(i,e));}
+      }
+      return saida;
+    }catch(e){return itens.map(i=>falha(i,e));}finally{clearTimeout(timer);}
+  }
   function tratarItensBloqueadosCustoPreco() {
-    const botao = botaoProsseguirItensBloqueados();
-    const resumo = resumoItensBloqueados();
-    if (!botao || !resumo.quantidade || carregamentoVisivel()) return;
-    const fornecedor = fornecedorAtualDaTela();
-    const assinatura = `${fornecedor.chave}|${resumo.quantidade}|${botao.disabled}`;
-    if (!ficouEstavel('itens_bloqueados_custo_preco', assinatura, 1200)) return;
-    const itens=Array.from(document.querySelectorAll('#tabelaItensBloquedos tbody tr')).filter(l=>l.cells.length>=7).map(l=>({produtoKey:somenteNumeros(l.cells[0].textContent),descricao:normalizarTexto(l.cells[1].textContent),custo:normalizarTexto(l.cells[2].textContent),preco:normalizarTexto(l.cells[3].textContent),diferenca:normalizarTexto(l.cells[4].textContent),percentual:normalizarTexto(l.cells[5].textContent),limite:normalizarTexto(l.cells[6].textContent)}));
-    if(!itens.length || itens.some(i=>!i.produtoKey)){pausarAutomacao('CRF: tabela de custo não interpretada; não avançar.');return;}
-    crfAcumular('custo_preco',`Bloqueio custo/preço (${itens.length} item(ns))`,itens);
-    const nota=notaAtual();
+    const botao=botaoProsseguirItensBloqueados(), form=document.querySelector('#formItensBloqueados');
+    const resumo=resumoItensBloqueados();
+    if(!botao||!form||!resumo.quantidade||carregamentoVisivel())return;
+    const itens=crfLerBloqueiosCusto();
+    if(!itens.length||itens.some(i=>!codigoCadastroPreValido(i.produtoKey)||!i.descricao)){pausarAutomacao('CRF: tabela de custo não interpretada; não avançar.', 'falha_tecnica_custo');return;}
+    const assinatura=crfAssinaturaCusto(itens), nota=notaAtual(), r=crfExecAtual();
+    if(!r||!nota||!ficouEstavel('itens_bloqueados_custo_preco',assinatura+'|'+botao.disabled,1200))return;
+    const motivo=`Bloqueio custo/preço (${itens.length} item(ns))`;
+    let b=r.bloqueios.find(b=>b.tipo==='custo_preco'&&crfAssinaturaCusto(b.itens||[])===assinatura);
+    // O impedimento é registrado ANTES de qualquer consulta. Falha de atribuição nunca libera a NF.
+    if(!b){crfAcumular('custo_preco',motivo,itens.map(i=>({...i,atribuicaoCusto:null})));return;}
+    if(!b.itens.every(i=>i.atribuicaoCusto&&typeof i.atribuicaoCusto.ok==='boolean')){
+      if(crfCustoEmCurso)return;
+      const trabalho={id:r.id,form,assinatura};crfCustoEmCurso=trabalho;
+      crfConsultarBloqueiosCusto(nota,itens,r.totalFaturados).then(saida=>{
+        const e=lerEstado(), atual=crfExecAtual(e);
+        if(!e.executando||e.pausado||atual?.id!==trabalho.id||document.querySelector('#formItensBloqueados')!==form||crfAssinaturaCusto(crfLerBloqueiosCusto())!==assinatura||!conferirIdentidadeDaNota())return;
+        crfAtualizar(x=>({...x,autorizacao:null,bloqueios:x.bloqueios.map(b=>b.tipo==='custo_preco'&&crfAssinaturaCusto(b.itens||[])===assinatura?{...b,itens:saida}:b)}));
+      }).catch(e=>console.warn('[CRF] atribuição custo:',e)).finally(()=>{if(crfCustoEmCurso===trabalho)crfCustoEmCurso=null;});
+      return;
+    }
     solicitarAcao(`${nota.nfKey}:custo_preco:prosseguir`,'custo_preco_prosseguir','Bloqueio de custo registrado; prosseguindo SOMENTE para análise, liberação impedida.',botao);
   }
 
@@ -5828,7 +6113,7 @@
     const valoresDiferenca = diferencas.map((celula) => valorMonetarioBr(celula.textContent));
     const valoresNaoPedidos = itensNaoPedidos.map((celula) => valorMonetarioBr(celula.textContent));
     if ([...valoresDiferenca, ...valoresNaoPedidos].some(Number.isNaN)) {
-      pausarAutomacao('Não consegui interpretar todos os valores da totalização. Confira a tela e decida manualmente.');
+      pausarAutomacao('Não consegui interpretar todos os valores da totalização.', 'falha_tecnica_totalizacao');
       return;
     }
     const diferencasNaoZero = valoresDiferenca.filter((valor) => Math.abs(valor) > 0.004);
@@ -6175,7 +6460,7 @@
       const detalhe=!w?'controle ausente':!checkbox?'checkbox ausente':`protocolo ${w.dataset.crfProtocolo||'ausente'} (esperado 2)`;
       if(p){
         if(ficouEstavel('crf_ponte_sem_prova',assinaturaPonte,60000))pausarAutomacao(`CRF: comunicação com a varredura interrompida há 60 s (${detalhe}). Pedido já solicitado; não repetir aprovações.`);
-      }else if(ficouEstavel('crf_ext_ausente',assinaturaPonte,12000))pausarAutomacao(`CRF: extensão de divergências indisponível (${detalhe}). Nenhuma varredura solicitada nesta execução.`);
+      }else if(ficouEstavel('crf_ext_ausente',assinaturaPonte,12000))pausarAutomacao(`CRF: extensão de divergências indisponível (${detalhe}). Nenhuma varredura solicitada nesta execução.`, 'extensao_divergencias_ausente');
       return;
     }
     estabilidadePorChave.delete('crf_ext_ausente');
@@ -6204,7 +6489,7 @@
     const atual=crfExecAtual();
     const tecnico=!rel.completa||rel.inconclusivos>0||['erro','interrompida'].includes(rel.estado);
     if(atual.bloqueios.length){abortarAutomaticamente(crfMotivo(atual),{falhaTecnica:tecnico});return;}
-    pausarAutomacao(tecnico?'CRF: varredura inconclusiva. '+rel.motivo:'CRF: somente análise concluída, sem autorização para aprovar.');
+    pausarAutomacao(tecnico?'CRF: varredura inconclusiva. '+rel.motivo:'CRF: somente análise concluída, sem autorização para aprovar.', tecnico ? 'varredura_tecnica_encerrada' : 'decisao_manual_necessaria');
   }
 
   function tratarFinalRomaneio() {
@@ -6559,6 +6844,13 @@
       // Durante o clique anterior, aguardar a troca do documento (ou a
       // resposta nativa explícita); não atuar sobre uma montagem transitória.
       tratarPedidosSemPedido();
+      // O retorno antecipado desta tela não pode impedir o watchdog.
+      const depois = lerEstado();
+      if (depois.executando && !depois.pausado && depois.acaoAtual === estado.acaoAtual &&
+        crfBuscaOutrosExpirou(depois)) {
+        crfEncerrarCapturaBuscaOutros();
+        pausarFalhaTecnicaPedidos('A busca de pedidos não retornou confirmação em 60 segundos; ausência de pedidos não comprovada.');
+      }
       return;
     }
     if (emCorrecao) {
@@ -6725,7 +7017,7 @@
 
   function statusVisual(estado) {
     if (estado.etapa === 'fila_concluida') return { texto: 'Concluído', classe: 'concluido' };
-    if (estado.pausado && etapaTecnicaDePedidos(estado.etapa) && podeAdiarFalhaTecnicaPedidos()) return { texto: 'Adiando', classe: 'executando' };
+    if (estado.pausado && etapaTecnicaAdiavel(estado.etapa) && podeAdiarFalhaTecnicaPedidos()) return { texto: 'Adiando', classe: 'executando' };
     if (estado.pausado) return { texto: 'Pausado', classe: 'pausado' };
     if (estado.executando) return { texto: 'Executando', classe: 'executando' };
     return { texto: 'Parado', classe: 'parado' };
@@ -6944,7 +7236,7 @@
     const pularTecnica = painel.querySelector('[data-rln="pular-tecnica"]');
     pularTecnica.checked = podeAdiarFalhaTecnicaPedidos(ajustes);
     pularTecnica.disabled = !ajustes.autoAbortar;
-    pularTecnica.title = ajustes.autoAbortar ? 'Adiar falhas técnicas sem registrar divergência.' : 'AutoAbortar desligado: nenhum adiamento técnico automático.';
+    pularTecnica.title = ajustes.autoAbortar ? 'Adiar falhas técnicas reconhecidas sem registrar divergência; pausas de segurança permanecem.' : 'AutoAbortar desligado: nenhum adiamento técnico automático.';
     const lista = painel.querySelector('[data-rln="lista"]');
     const htmlLista = estado.fila.map((nota, indice) => {
       const atualClasse = indice === estado.indiceAtual ? ' atual' : '';
@@ -6997,7 +7289,8 @@
 
   function montarPainel() {
     if (document.querySelector('#rln-painel')) return;
-    const ajustes = lerAjustes();
+    // Cada documento abre recolhido, independentemente do estado visual anterior.
+    const ajustes = { ...lerAjustes(), minimizado: true };
     const raiz = document.createElement('section');
     raiz.id = 'rln-painel';
     raiz.classList.toggle('minimizado', ajustes.minimizado);
@@ -7064,7 +7357,7 @@
           <label class="rln-opcao-auto rln-opcao-ordem-pedidos" title="Melhor: cobertura e preço; antigo/novo: ordem cronológica.">
             <span>Pedidos</span><select data-rln="pedidos-antigos"><option value="melhor">Melhor</option><option value="antigo">+ antigo</option><option value="novo">+ novo</option></select>
           </label>
-          <label class="rln-opcao-auto rln-opcao-pular-tecnica" title="AutoAbortar de falhas técnicas de pedidos: adia a NF, inclusive falha de vínculo/desvínculo e janela fechada, sem divergência nem memória. Só funciona com AutoAbortar ligado. Desligado, preserva a NF para inspeção. Protege janelas não identificadas.">
+          <label class="rln-opcao-auto rln-opcao-pular-tecnica" title="Adia falhas técnicas reconhecidas (pedidos, extensões, leitura e varredura encerrada), sem divergência nem memória. Só funciona com AutoAbortar ligado. Mantém pausas manuais e de segurança, inclusive operações finais sem confirmação.">
             <input data-rln="pular-tecnica" type="checkbox" ${podeAdiarFalhaTecnicaPedidos(ajustes) ? 'checked' : ''} ${!ajustes.autoAbortar ? 'disabled' : ''}>
             <span>Pular f. téc.</span>
           </label>
@@ -7305,7 +7598,7 @@
       }
       #rln-painel.minimizado > header { min-height: 0; width: 100%; height: 100%; padding: 0; justify-content: center; background: transparent; }
       #rln-painel.minimizado .rln-titulo, #rln-painel.minimizado .rln-corpo { display: none; }
-      #rln-painel.minimizado > header button { width: 100%; height: 100%; border-radius: 999px; background: #2563eb; font-size: 14px; }
+      #rln-painel.minimizado > header button { width: 100%; height: 100%; border-radius: 999px; background: #2563eb; font-size: 12px; }
       tr.rln-mapeada > td { background: rgba(37, 99, 235, .06) !important; }
       tr.rln-atual > td { background: rgba(245, 158, 11, .12) !important; box-shadow: inset 0 2px #f59e0b, inset 0 -2px #f59e0b; }
       tr.rln-concluida > td { background: rgba(22, 163, 74, .10) !important; }
@@ -7416,8 +7709,9 @@
       if (!lerAjustes().autoAbortar) { atualizarPainel(); return; }
       salvarAjustes({ pularFalhasPesquisaPedidos: evento.target.checked });
       registrar(evento.target.checked
-        ? 'Pular falha técnica de pedidos ativado: adia a NF sem divergência nem memória; preferência salva.'
-        : 'Pular falha técnica de pedidos desativado: preserva a pausa para inspeção; preferência salva.', 'info');
+        ? 'Pular falha técnica ativado: adia falhas reconhecidas sem divergência nem memória; preferência salva.'
+        : 'Pular falha técnica desativado: preserva a pausa para inspeção; preferência salva.', 'info');
+      monitorar();
     });
     raiz.querySelector('[data-rln="auto-abortar"]').addEventListener('change', (evento) => {
       salvarAjustes({ autoAbortar: evento.target.checked });
@@ -7473,7 +7767,7 @@
         CHAVE_CATALOGO_COMPRADORES, CHAVE_SELECAO_COMPRADORES, CHAVE_IGNORADOS_COMPRADORES, CHAVE_SETORES_CRF, CHAVE_RELATORIO_DIVERGENCIAS].includes(evento.key)) {
         atualizarPainel();
         atualizarMarcacoesDaGrade();
-        if (evento.key === CHAVE_ESTADO) window.setTimeout(monitorar, 80);
+        if (evento.key === CHAVE_ESTADO || evento.key === CHAVE_AJUSTES) window.setTimeout(monitorar, 80);
       }
 
       if (evento.key === CHAVE_STATUS_FIREBASE_PENDENTE && evento.newValue) {
