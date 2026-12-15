@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bluesoft • Comprador na Consulta de NF-e
 // @namespace    clncentral/bluesoft-comprador-nfe
-// @version      2.9.0
+// @version      2.9.1
 // @description  CRF: catálogo dinâmico de setores, revalidação seletiva, identidade nativa da caixa e integrações preservadas.
 // @author       CLN Central
 // @match        https://erp.bluesoft.com.br/flex/operacao/consultaErrosImportacaoNfe/index.action*
@@ -11,12 +11,12 @@
 // @require      https://www.gstatic.com/firebasejs/10.12.5/firebase-auth-compat.js
 // @require      https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js
 // ==/UserScript==
-// robo_compradores.js — teste local 2.9.0
+// robo_compradores.js — teste local 2.9.1
 
 (function () {
     "use strict";
 
-    // CRF 2.9.0 — catálogo oficial via tela 111. O mapa legado abaixo é
+    // CRF 2.9.1 — catálogo oficial via tela 111. O mapa legado abaixo é
     // usado EXCLUSIVAMENTE para identificar quais caches da v2.8 ficaram antigos.
     // Nunca é usado para atribuir comprador ou publicar catálogo.
     const MAPA_LEGADO_280 = Object.freeze({
@@ -343,6 +343,8 @@
     const fila = [];
     const notasNaFila = new Set();
     const estados = new Map();
+    const consultasNfAtivasCRF = new Set();
+    const renovacoesNfCRF = new Set();
 
     // ============================================================
     // CTRL + F: MODO_RELATORIO_CARGAS
@@ -390,6 +392,7 @@
     prepararObservadorMetadadosNotas();
     prepararCapturaCompradorParaRecebimento();
     iniciarPonteCacheSefazIndependente();
+    instalarPonteRenovacaoNfCRF();
 
     // Apenas uma conferência de segurança ocasional.
     // As novas linhas normalmente são detectadas pelo MutationObserver.
@@ -1259,7 +1262,7 @@
     }
 
     // Diagnóstico local para suporte. Nenhuma consulta ou escrita adicional.
-    window.__crfDiagnosticoCompradores = () => JSON.parse(JSON.stringify({versao:"2.9.0",catalogoVigente:catalogoVigente(),erroCatalogo,coletadoEm:catalogo?.coletadoEm||null,setores:Object.values(catalogo?.porKey||{}),compradores:Object.values(MAPA_DE_COMPRADORES).filter((n,i,a)=>a.indexOf(n)===i),produtosLocais:Object.keys(cache.produtos).length,produtosPendentes:Object.entries(cache.produtos).filter(([,p])=>!registroSetorAtual(p)).map(([codigo,p])=>({codigo,setorKey:p.setorKey,comprador:p.compradorSalvo||p.comprador||"",motivo:"Vínculo a confirmar"})),notasLocais:Object.keys(cache.notas).length}));
+    window.__crfDiagnosticoCompradores = () => JSON.parse(JSON.stringify({versao:"2.9.1",catalogoVigente:catalogoVigente(),erroCatalogo,coletadoEm:catalogo?.coletadoEm||null,setores:Object.values(catalogo?.porKey||{}),compradores:Object.values(MAPA_DE_COMPRADORES).filter((n,i,a)=>a.indexOf(n)===i),produtosLocais:Object.keys(cache.produtos).length,produtosPendentes:Object.entries(cache.produtos).filter(([,p])=>!registroSetorAtual(p)).map(([codigo,p])=>({codigo,setorKey:p.setorKey,comprador:p.compradorSalvo||p.comprador||"",motivo:"Vínculo a confirmar"})),notasLocais:Object.keys(cache.notas).length}));
     // Diagnóstico de leitura local, não consulta nem altera a NF/Firebase.
     window.__clnDiagnosticoItensNf = nfKey => {
         const chave = String(nfKey || "");
@@ -1347,6 +1350,9 @@
 
         const mapa = carregarCompradoresPorNf();
         const agora = Date.now();
+        const dadosPublicados = dadosItensParaPublicar(estado, nfKey);
+        if (!dadosPublicados) return false;
+        const ttlItens = dadosPublicados.analiseCompleta !== true ? TTL_ITENS_FALLBACK_MS : dadosPublicados.possuiItemSemCadastro ? TTL_ITENS_SEM_CADASTRO_MS : CACHE_TTL_NOTAS_MS;
 
         mapa.versao = 1;
         mapa.registros = mapa.registros || {};
@@ -1362,9 +1368,9 @@
             mapaAssinatura: ASSINATURA_MAPA,
             revisaoApuracaoCompradores: REVISAO_APURACAO_COMPRADORES_NF,
             produtoCompradores: Array.isArray(estado?.produtoCompradores) ? estado.produtoCompradores : [],
-            dadosItensNf: dadosItensParaPublicar(estado, nfKey),
+            dadosItensNf: dadosPublicados,
             salvoEm: agora,
-            expiraEm: agora + CACHE_TTL_NOTAS_MS
+            expiraEm: dadosPublicados.coletadoEm + ttlItens
         };
 
         // Mantém o mapa local sob controle.
@@ -2310,8 +2316,68 @@
         colgroup.appendChild(col);
     }
 
+    // Ponte DOM entre a janela de recebimento (extensão isolada) e sua consulta 623.
+    // Só atende uma NF presente na própria grade. Não altera a NF no ERP.
+    function invalidarNotaCRF(nf) {
+        delete cache.notas[nf];
+        for (const [storage, chave] of [[localStorage, CHAVE_COMPRADORES_POR_NF_LOCAL], [sessionStorage, CHAVE_COMPRADORES_POR_NF]]) {
+            const m = JSON.parse(storage.getItem(chave) || 'null');
+            if (m?.versao === 1 && m.registros && Object.hasOwn(m.registros,nf)) { delete m.registros[nf]; storage.setItem(chave, JSON.stringify(m)); }
+        }
+        const contexto = JSON.parse(sessionStorage.getItem(CHAVE_CONTEXTO_RECEBIMENTO) || 'null');
+        if (String(contexto?.notaFiscalKey) === nf) limparContextoCompradorRecebimento();
+        gravarCache();
+    }
+    async function renovarNotaCRF(req) {
+        const nf = req.nfKey;
+        if (!linhaDaNotaFiscalKey(nf) || !nfPermitidaNoModoRelatorio(nf)) throw new Error('NF não está na grade de origem.');
+        if (pausaModalManifestacao || renovacoesNfCRF.has(nf) || consultasNfAtivasCRF.has(nf)) throw new Error('Compradores ocupado nesta NF; nenhuma seleção autorizada.');
+        renovacoesNfCRF.add(nf);
+        notasEmProcessamento += 1;
+        try {
+            for (let i=fila.length-1;i>=0;i--) if(fila[i]===nf) fila.splice(i,1);
+            notasNaFila.delete(nf);
+            invalidarNotaCRF(nf);
+            definirEstado(nf,{tipo:'carregando',mensagem:'Atualizando produtos após mudança cadastral…'});
+            if (!catalogoVigente() && !await atualizarCatalogo()) throw new Error('Catálogo de setores indisponível.');
+            const dadosItensNf = await buscarTodosProdutosDireto(nf,null,req);
+            if (!dadosItensValidos(dadosItensNf,nf,false) || dadosItensNf.possuiItemSemCadastro) throw new Error('Itens atuais incompletos ou sem cadastro; revisão necessária.');
+            const produtos = produtosDosItensNf(dadosItensNf);
+            const notaCache = {produtos,dadosItensNf,motivo:'',salvoEm:dadosItensNf.coletadoEm};
+            const resultados = await resolverTodosProdutosDaNota(nf,notaCache);
+            const estado = criarEstadoTodosProdutos(notaCache,resultados,false);
+            if (estado.tipo !== 'concluido' || !estado.coletaCompleta || !catalogoVigente() || !linhaDaNotaFiscalKey(nf) || pausaModalManifestacao) throw new Error('Compradores ou grade atual não confirmados.');
+            estado.fonte='bluesoft';
+            cache.notas[nf]=notaCache; gravarCache();
+            definirEstado(nf,estado);
+            const registro=carregarCompradoresPorNf().registros?.[nf];
+            if (registro?.dadosItensNf?.coletadoEm!==dadosItensNf.coletadoEm) throw new Error('Não foi possível persistir os compradores atualizados.');
+            gravarNotaFirebase(nf,notaCache,resultados,obterFornecedorDaLinha(linhaDaNotaFiscalKey(nf))).catch(()=>{});
+            return registro;
+        } catch (erro) {
+            try { invalidarNotaCRF(nf); } catch (_) {}
+            definirEstado(nf,{tipo:'erro',mensagem:resumirErro(erro)});
+            throw erro;
+        } finally {
+            renovacoesNfCRF.delete(nf);
+            notasEmProcessamento=Math.max(0,notasEmProcessamento-1);
+            setTimeout(processarFila,PAUSA_ENTRE_NOTAS_MS);
+        }
+    }
+    function instalarPonteRenovacaoNfCRF() {
+        document.documentElement.setAttribute('data-crf-renovar-compradores','1');
+        document.addEventListener('crf:renovar-compradores:v1',async ev=>{
+            let req; try { req=JSON.parse(ev.detail); } catch (_) { return; }
+            if (!req || !/^[a-f0-9-]{36}$/.test(req.id||'') || !['nfKey','lojaKey','fornecedorKey'].every(k=>typeof req[k]==='string' && /^\d+$/.test(req[k])) || !linhaDaNotaFiscalKey(req.nfKey)) return;
+            let resp;
+            try {resp={id:req.id,nfKey:req.nfKey,ok:true,registro:await renovarNotaCRF(req)};}
+            catch (erro) {resp={id:req.id,nfKey:req.nfKey,ok:false,erro:resumirErro(erro)};}
+            document.dispatchEvent(new CustomEvent('crf:compradores-renovados:v1',{detail:JSON.stringify(resp)}));
+        });
+    }
+
     function enfileirarNota(notaFiscalKey, forcar = false) {
-        if (!notaFiscalKey || notasNaFila.has(notaFiscalKey)) {
+        if (!notaFiscalKey || notasNaFila.has(notaFiscalKey) || renovacoesNfCRF.has(notaFiscalKey) || consultasNfAtivasCRF.has(notaFiscalKey)) {
             return;
         }
 
@@ -2355,7 +2421,9 @@
                 continue;
             }
 
+            if (renovacoesNfCRF.has(notaFiscalKey) || consultasNfAtivasCRF.has(notaFiscalKey)) continue;
             notasEmProcessamento += 1;
+            consultasNfAtivasCRF.add(notaFiscalKey);
 
             (async () => {
                 try {
@@ -2368,6 +2436,7 @@
                         mensagem: resumirErro(erro)
                     });
                 } finally {
+                    consultasNfAtivasCRF.delete(notaFiscalKey);
                     notasEmProcessamento = Math.max(0, notasEmProcessamento - 1);
                     setTimeout(processarFila, PAUSA_ENTRE_NOTAS_MS);
                 }
@@ -3188,7 +3257,7 @@ async function consultarNota(notaFiscalKey) {
 
         const setores=document.createElement("button");
         setores.type="button"; setores.className="cln-fb-btn crf-setores"; setores.textContent="S";
-        setores.addEventListener("click",async e=>{e.preventDefault();e.stopPropagation();if(e.shiftKey){const url=URL.createObjectURL(new Blob([JSON.stringify(window.__crfDiagnosticoCompradores(),null,2)],{type:"text/plain;charset=utf-8"}));const a=document.createElement("a");a.href=url;a.download=`CRF_Compradores_v2.9.0_${Date.now()}.txt`;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),3000);return;}setores.disabled=true;try{await atualizarCatalogo(true);varrerTabela();processarFila();}finally{setores.disabled=false;atualizarControlesFirebase();}});
+        setores.addEventListener("click",async e=>{e.preventDefault();e.stopPropagation();if(e.shiftKey){const url=URL.createObjectURL(new Blob([JSON.stringify(window.__crfDiagnosticoCompradores(),null,2)],{type:"text/plain;charset=utf-8"}));const a=document.createElement("a");a.href=url;a.download=`CRF_Compradores_v2.9.1_${Date.now()}.txt`;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),3000);return;}setores.disabled=true;try{await atualizarCatalogo(true);varrerTabela();processarFila();}finally{setores.disabled=false;atualizarControlesFirebase();}});
         area.append(fonte, limpar, setores, flag);
         th.appendChild(area);
         atualizarControlesFirebase();
@@ -3712,7 +3781,7 @@ async function consultarNota(notaFiscalKey) {
             Array.isArray(dados.itensNaoFaturados) ? dados.itensNaoFaturados.length : null, notaFiscalKey);
     }
 
-    async function buscarTodosProdutosDireto(notaFiscalKey, aoEncontrarPrimeiro = null) {
+    async function buscarTodosProdutosDireto(notaFiscalKey, aoEncontrarPrimeiro = null, identidadeCRF = null) {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), TEMPO_LIMITE_ENDPOINT_MS);
         const endpoint = endpointConfrontoDireto(notaFiscalKey);
@@ -3753,6 +3822,7 @@ async function consultarNota(notaFiscalKey) {
                 throw new Error("Estrutura do endpoint do confronto mudou.");
             }
 
+            if (identidadeCRF && (String(dados?.lojaKey) !== identidadeCRF.lojaKey || String(dados?.dadosNotaFiscal?.fornecedorKey) !== identidadeCRF.fornecedorKey)) throw new Error("Identidade de loja/fornecedor mudou durante a atualização.");
             const dadosItensNf = coletarProdutosDoJsonConfronto(dados, notaFiscalKey);
             const produtos = produtosDosItensNf(dadosItensNf);
             if (produtos.length && typeof aoEncontrarPrimeiro === "function") {
