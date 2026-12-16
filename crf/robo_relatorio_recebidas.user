@@ -1,8 +1,8 @@
-// Bluesoft_Relatorio_NF_Recebidas_v2.3.3.user.js
+// Bluesoft_Relatorio_NF_Recebidas_v2.3.9.user.js
 // ==UserScript==
 // @name         Bluesoft • NF Recebidas | Vencimentos e Impressão por Tipo
 // @namespace    clncentral/bluesoft
-// @version      2.3.3
+// @version      2.3.9
 // @description  Imprime parcelas por NF única, confere vencimentos e consulta usuários de Receber/Recebido e resume lançamentos por usuário no relatório A4 retrato.
 // @author       CLN Central
 // @match        https://erp.bluesoft.com.br/flex/report/index/estoquenfe/entrada/NotaFiscalRecebidaReport.report*
@@ -14,6 +14,9 @@
   'use strict';
 
   const PREFIX = 'cln-nf-';
+  const VERSION = '2.3.9';
+  if (window.__clnRose238Active) return;
+  window.__clnRose238Active = true;
   const MAX_SOURCE_ROWS = 4000;
   const MAX_DISTINCT_NFS = 20000;
   const FETCH_CONCURRENCY = 5;
@@ -31,7 +34,7 @@
   const requests = new WeakMap();
   // A omissão é apenas na impressão: T.N e Nº Parcela continuam disponíveis para as regras internas.
   const OMIT_COLUMNS = new Set(['dataVencimento', 'valorPagamentoParcela', 'valorFatura']);
-  const PRINT_HIDE_COLUMNS = new Set(['serie', 'cofGrupo', 'cofNf', 'quantidadeRecebida', 'contratoFornecimentoKey', 'cartaCorrecaoKey']);
+  const PRINT_HIDE_COLUMNS = new Set(['serie', 'cofGrupo', 'cofNf', 'quantidadeRecebida', 'contratoFornecimentoKey', 'cartaCorrecaoKey','valorDevolucoesNoAtoNf','valorDevolucoesAposNf']);
   const LABELS = {
     numero: 'Nº NF', serie: 'Série', lojaKey: 'Loja', nomeAbreviadoPessoa: 'Fornecedor',
     cofGrupo: 'Tipo', cofNf: 'CFOP', cpfCnpj: 'CPF/CNPJ',
@@ -45,6 +48,7 @@
     contratoFornecimentoKey: 'C.F.', cartaCorrecaoKey: 'C/C',
     dataVencimento: 'Vencimento', valorPagamentoParcela: 'Nº Parcela', valorFatura: 'Valor parcela'
   };
+  const RETURN_FIELDS=["valorDevolucoesNoAtoNf","valorDevolucoesAposNf"];
   const MONEY_COLUMNS = new Set([
     'valorTotalNota', 'valorTotalProdutoNf', 'valorDescontoNf', 'valorPisNf',
     'valorCofinsNf', 'valorIpiNf', 'valorIcmsNf', 'valorIcmsStNf',
@@ -75,7 +79,8 @@
     searchOldPager: '',
     searchOldFirstRow: null,
     queuedPrint: false,
-    printGoodsOnly: false,
+    printGoodsOnly: true,
+    printMode: "all",
     watchdog: null
   };
 
@@ -314,6 +319,12 @@
       }
       const note = grouped.get(row._nfKey);
       note._sourceRowCount++;
+      for(const key of RETURN_FIELDS){
+        const v=Object.hasOwn(row,key)?parseMoney(row[key]):null;
+        (note._returnAmounts??={})[key]??=new Set();
+        note._returnAmounts[key].add(v);
+      }
+      (note._returnRows??=[]).push({parcela:text(row.valorPagamentoParcela),ap:text(row.apKey),valores:Object.fromEntries(RETURN_FIELDS.map(k=>[k,Object.hasOwn(row,k)?parseMoney(row[k]):null]))});
       note._parcelRows.push(parcelRecord(row));
       if (row.dataVencimento) note._dates.add(row.dataVencimento);
       if(text(row.contratoFornecimentoKey))note._cfIds.add(text(row.contratoFornecimentoKey));
@@ -387,7 +398,7 @@
       try { creator = userFromLogs(doc, /^nota fiscal criada\.?$/); } catch(e) { creator = 'Indisp.'; creatorError = e.message; }
       try { confirmer = userFromLogs(doc, /^confirmacao da nota fiscal\.?$/); } catch(e) { confirmer = 'Indisp.'; confirmationError = e.message; }
       let paymentLinks=null; try{paymentLinks=linkedPaymentOrders(doc,nfKey,'');}catch(_){}
-      return {category:category || UNKNOWN, description, verified:!!category, creator, creatorError, confirmer, confirmationError,paymentLinks};
+      return {category:category || UNKNOWN, description, verified:!!category, creator, creatorError, confirmer, confirmationError,paymentLinks,originLinks:paymentIdentity(doc,nfKey,'input[name="nfKey"],input#nfKey')?originatedLinks(doc):null};
     } finally { clearTimeout(timeout); }
   }
 
@@ -395,7 +406,7 @@
     const code = text(note.cofGrupo).toUpperCase();
     const group = code === 'A' ? OTHER : code === 'B' ? 'Mercadorias' : /^(O|T)$/.test(code) ? TRANSFER : null;
     Object.assign(note,{_category:group || info.category, _description:info.description, _verified:!!group || info.verified,
-      _creator:info.creator, _creatorError:info.creatorError, _confirmer:info.confirmer, _confirmationError:info.confirmationError, _detailDone:true,_paymentLinks:info.paymentLinks});
+      _creator:info.creator, _creatorError:info.creatorError, _confirmer:info.confirmer, _confirmationError:info.confirmationError, _detailDone:true,_paymentLinks:info.paymentLinks,_originLinks:info.originLinks});
     if (note._verified) natureCache[note._nfKey] = {category:note._category, description:info.description, at:Date.now(), combo:combo(note)};
   }
 
@@ -421,12 +432,14 @@
     return false;
   }
 
-  // Ordenação realmente numérica, independente da ordem original na Bluesoft.
+  // Ordem numérica: loja, número da NF e nfKey (desempate).
+  // As parcelas já são ordenadas por número em finishParcels.
   const noteNumberCollator = new Intl.Collator('pt-BR', {numeric:true, sensitivity:'base'});
   function compareNumber(a, b) {
-    const x = text(a.numero).trim(), y = text(b.numero).trim();
-    const cmp = noteNumberCollator.compare(x, y);
-    return cmp || noteNumberCollator.compare(text(a.lojaKey), text(b.lojaKey))
+    const lojaA = text(a.lojaKey).trim(), lojaB = text(b.lojaKey).trim();
+    return (Number(!lojaA) - Number(!lojaB))
+      || noteNumberCollator.compare(lojaA, lojaB)
+      || noteNumberCollator.compare(text(a.numero).trim(), text(b.numero).trim())
       || noteNumberCollator.compare(a._nfKey, b._nfKey);
   }
 
@@ -571,7 +584,7 @@
     const parcelas=[];
     for(let i=1;i<=12;i++){
       const d=val('QUANTIDADE_DIAS_'+i),p=val('PORCENTAGEM_FATURA_'+i);
-      if(!d&&!p)continue;
+      if((!d||/^0+$/.test(d))&&(!p||/^0+(?:[.,]0+)?$/.test(p)))continue;
       if(!/^\d{1,3}$/.test(d)||!/^\d+(?:[.,]\d+)?$/.test(p)||Number(p.replace(',','.'))<=0)throw Error('Parcela incompleta');
       parcelas.push({i,dias:Number(d),percentual:Number(p.replace(',','.'))});
     }
@@ -632,19 +645,51 @@
   }
   const readCF=(run,k)=>payMemo(run,'cf',k,()=>payGet(run,'/flex/Fornecimentojsp/contratofornecimentoalterar.jsp',{CONTRATO_FORNECIMENTO_KEY:k,ORIGEM:'PEDIDO'},doc=>contractPayment(doc,k)));
   const readOrder=(run,k)=>payMemo(run,'ped',k,()=>payGet(run,'/flex/comercial/pedido/obterPedido.action',{pedidoKey:k},doc=>orderPayment(doc,k),true));
-  const readNF=(run,n)=>payMemo(run,'nf',n._nfKey,()=>n._paymentLinks?Promise.resolve(n._paymentLinks):payGet(run,'/flex/comercial/consultaNotaFiscal/visualizar.action',{nfKey:n._nfKey},doc=>linkedPaymentOrders(doc,n._nfKey,payClean(n.lojaKey))));
+  const readNF=(run,n)=>{
+    const key='nf-live:'+n._nfKey;
+    if(run.promises.has(key))return run.promises.get(key);
+    const p=n._paymentLinks?Promise.resolve(n._paymentLinks):payGet(run,'/flex/comercial/consultaNotaFiscal/visualizar.action',{nfKey:n._nfKey},doc=>{
+      if(paymentIdentity(doc,n._nfKey,'input[name="nfKey"],input#nfKey'))n._originLinks=originatedLinks(doc);
+      return linkedPaymentOrders(doc,n._nfKey,payClean(n.lojaKey));
+    });
+    run.promises.set(key,p);return p;
+  };
   function utcDay(v){const k=parseDateBR(v);if(k===null)return null;const s=String(k);return Date.UTC(+s.slice(0,4),+s.slice(4,6)-1,+s.slice(6,8))/86400000;}
-  function commonPaymentOrders(orders){
-    return orders.length>1&&orders.every(o=>o.semEspecial===true&&payKey(o.contratoKey)&&o.contratoKey===orders[0].contratoKey&&samePayTerm(o.prazo,orders[0].prazo));
+  function supportedTerm(c){
+    const cp=c?.parcelas||[];
+    return !!c&&['1','21'].includes(c.tipo)&&['DD','FM'].includes(c.condicao)&&c.ciclo==='NAO'&&['1','2'].includes(c.referencia)&&cp.length>0&&
+      (c.tipo==='1'?cp.length===1:cp.length>=2)&&Math.abs(cp.reduce((s,p)=>s+p.percentual,0)-100)<.02&&
+      cp.every((p,i)=>p.i===i+1&&Number.isInteger(p.dias)&&p.dias>=0&&Number.isFinite(p.percentual)&&p.percentual>0);
   }
-  function parcelSchedule(n,c,order,pedidos,orders=[]) {
-    const multi=pedidos.length>1;
-    if(multi&&(!commonPaymentOrders(orders)||orders.length!==pedidos.length||new Set(orders.map(o=>o.pedidoKey)).size!==pedidos.length||!pedidos.every(k=>orders.some(o=>o.pedidoKey===k))||c?.contratoKey!==orders[0].contratoKey||c?.tipo!=='1'||n._parcels?.length!==1||!samePayTerm(orders[0].prazo,c.prazo)))return null;
-    if(!c||!['1','21'].includes(c.tipo)||!['DD','FM'].includes(c.condicao)||c.ciclo!=='NAO'||!['1','2'].includes(c.referencia)||order&&(!order.semEspecial||!samePayTerm(order.prazo,c.prazo)))return null;
-    const rows=n._parcels||[], cp=c.parcelas||[];
-    if(!n._parcelComplete||!cp.length||cp.length!==rows.length||c.tipo==='1'&&cp.length!==1||c.tipo==='21'&&cp.length<2||Math.abs(cp.reduce((sum,p)=>sum+p.percentual,0)-100)>=.02)return null;
-    if(cp.some((p,i)=>p.i!==i+1||!Number.isInteger(p.dias)||p.dias<0||!Number.isFinite(p.percentual)||p.percentual<=0)||rows.some((p,i)=>p.number!==i+1||p.conflict||p.empty))return null;
-    return cp;
+  function termSignature(c){return JSON.stringify([c.tipo,c.condicao,c.referencia,c.ciclo,c.parcelas.map(p=>[p.dias,p.percentual])]);}
+  function parcelSchedule(n,c){
+    const rows=n._parcels||[];
+    if(!supportedTerm(c)||!n._parcelComplete||rows.some((p,i)=>p.number!==i+1||p.conflict||p.empty))return null;
+    if(c.parcelas.length===1)return rows.map(()=>c.parcelas[0]);
+    return c.parcelas.length===rows.length?c.parcelas:null;
+  }
+  // Auditoria de datas por parcela: não usa média nem compensação.
+  function auditPayment(n){
+    const p=n._payment||{},c=p.contrato,rows=n._parcels||[];
+    const pending=reason=>({status:'Pendente',divergent:false,reason});
+    if(!supportedTerm(c)||!n._parcelComplete||!rows.length||rows.some(r=>r.conflict||r.empty))return pending(p.motivo||'Condição/parcelas não confirmadas');
+    const e=utcDay(n.dataEmissao),r=utcDay(n.dataRecebimento);
+    if(e===null||r===null||r<e||rows.some(x=>utcDay(x.due)===null))return pending('Datas inválidas');
+    const anchor=d=>c.condicao==='DD'?d:(()=>{const x=new Date(d*86400000);return Date.UTC(x.getUTCFullYear(),x.getUTCMonth()+1,0)/86400000;})();
+    const base=anchor(c.referencia==='1'?e:r);
+    const expected=c.parcelas.map(t=>({day:base+t.dias,pct:t.percentual}));
+    const actual=rows.map(x=>({day:utcDay(x.due),amount:x.amount}));
+    const countDiff=expected.length!==actual.length;
+    const schedule=parcelSchedule(n,c);
+    let deltas=[];
+    if(schedule)deltas=rows.map((x,i)=>utcDay(x.due)-(base+schedule[i].dias));
+    else if(actual.length===1)deltas=expected.map(x=>actual[0].day-x.day);
+    else return {...pending('Quantidades diferentes sem correspondência segura'),countDiff,expected,actual};
+    const early=deltas.some(d=>d<0),late=deltas.some(d=>d>0);
+    const dateDiff=deltas.some(d=>d!==0),divergent=countDiff||dateDiff;
+    const status=!divergent?'Conforme':early&&late?'Mista':early?'Desfavorável':late?'Favorável':'Alterada';
+    return {status,divergent,countDiff,dateDiff,distributionDiff:false,expected,actual,deltas,
+      estimated:!p.linksConfirmed||!!p.fallback,reason:[countDiff?`Parcelamento ${expected.length} → ${actual.length}`:'',dateDiff?'Datas diferentes':'',!p.linksConfirmed||p.fallback?'Estimativa pelo contrato atual':''].filter(Boolean).join(' · '),operational:Math.max(0,anchor(r)-base)};
   }
   function parcelLoss(n,p,c,term){
     const e=utcDay(n.dataEmissao),r=utcDay(n.dataRecebimento),v=utcDay(p.due);
@@ -658,13 +703,24 @@
     return {perdidos:Math.max(0,esperadoRecebimento-v),efetivo,entrega:r-e,antecipacao:Math.max(0,esperado-v),desvio:v-esperado,esperado,esperadoRecebimento,modalidade:c.condicao};
   }
   function applyParcelPayments(n){
-    const p=n._payment||{}, c=p.contrato, schedule=parcelSchedule(n,c,p.ord,p.pedidos||[],p.orders||[]);
+    const p=n._payment||{}, c=p.contrato, schedule=parcelSchedule(n,c);
     for(const [i,row] of (n._parcels||[]).entries()){
       const term=schedule?.[i];
       row.negociado=term?{...term}:null;
-      row.prazoLabel=term?`${term.dias} ${c.condicao}${p.ref?'–'+p.ref:''}${p.fonte?.startsWith('C.F.')?'*':''}`:(i===0?n._paymentLabel||'Não conf.':'');
+      row.prazoLabel=term?`${term.dias} ${c.condicao}${p.ref?'–'+p.ref:''}${p.fonte?.startsWith('C.F.')||!p.linksConfirmed?'*':''}`:(i===0?(n._paymentLabel||'Não conf.')+(!c&&p.prazo?' ?':''):'');
       row.perda=term?parcelLoss(n,row,c,term):null;
       row.lostLabel=row.perda?'~'+row.perda.perdidos:'—';
+      row.contractDelta=row.perda?.desvio??null;
+      row.deltaRange=null;
+      if(!term&&supportedTerm(c)&&n._parcelComplete&&n._parcels.length===1&&c.parcelas.length>1){
+        const comparisons=c.parcelas.map(t=>parcelLoss(n,row,c,t));
+        if(comparisons.every(Boolean)){
+          const ds=comparisons.map(x=>x.desvio), ls=comparisons.map(x=>x.perdidos);
+          row.deltaRange=[Math.min(...ds),Math.max(...ds)];
+          const lo=Math.min(...ls),hi=Math.max(...ls);
+          row.lostLabel=lo===hi?'~'+lo:`~${lo} a ${hi}`;
+        }
+      }
       row.motivo=row.perda?'':term?'Data inválida ou inconsistente':p.motivo||'Parcelas/condições não permitem correspondência segura';
     }
     const rows=n._parcels||[], valid=rows.filter(r=>r.perda);
@@ -676,32 +732,79 @@
     if(valid.length===rows.length&&valid.length&&!p.motivo)p.motivo='';
     else if(valid.length!==rows.length&&!p.motivo)p.motivo='Condição/parcelas não permitem cálculo seguro para todas as linhas';
     n._lostLabel=rows.length===1?rows[0].lostLabel:'—';
+    n._audit=auditPayment(n);
+    // Condição especial no pedido: manter visível para conferência, sem inventar prazo.
+    if(p.condicaoEspecial){
+      for(const [i,row] of rows.entries()){
+        row.prazoLabel=i===0?'Cond. E':'';
+        row.negociado=null;row.perda=null;row.lostLabel='—';row.contractDelta=null;row.deltaRange=null;
+        row.motivo='Pedido indica condição especial; prazo efetivo por loja não confirmado.';
+      }
+      p.perda=null;p.perdaMaxima=null;p.parcelasCalculadas=0;p.estimativa=false;
+      n._lostLabel='—';
+      n._audit={status:'Cond. E',divergent:false,review:true,reason:'Condição especial de pagamento no pedido; conferir condição por loja.'};
+      return false;
+    }
+    if(!c&&Number.isInteger(p.uncertainDD)&&p.uncertainDD>=0&&n._parcelComplete&&rows.length){
+      const e=utcDay(n.dataEmissao),r=utcDay(n.dataRecebimento),d=p.uncertainDD;
+      if(e!==null&&r!==null&&r>=e&&rows.every(x=>utcDay(x.due)!==null&&!x.conflict&&!x.empty)){
+        for(const row of rows){
+          const v=utcDay(row.due),de=v-(e+d),dr=v-(r+d);
+          row.prazoLabel=`${d} DD?`;row.lostLabel='~'+Math.max(0,-dr);
+          row.deltaRange=de===dr?[de,de]:[dr,de];row.contractDelta=de===dr?de:null;
+          row.motivo='Referência E/R não confirmada; Δ C. apresenta faixa entre recebimento e emissão.';
+        }
+        const early=rows.some(x=>x.deltaRange[1]<0),late=rows.some(x=>x.deltaRange[0]>0);
+        const countDiff=rows.length!==1;
+        n._audit={status:early?(late?'Mista':'Desfavorável'):'Pendente',divergent:early,countDiff,dateDiff:early||late,distributionDiff:false,estimated:true,expected:[{day:e+d,pct:100}],actual:rows.map(x=>({day:utcDay(x.due),amount:x.amount})),reason:'Estimativa DD: referência E/R não confirmada; antecipação somente quando ocorre nas duas bases.'};
+        p.estimativa=true;p.parcelasCalculadas=rows.length;
+      }
+    }
     return valid.length===rows.length&&valid.length>0;
   }
   const isPurchase=n=>n._category==='Mercadorias'&&text(n.cofGrupo).toUpperCase()==='C';
   async function paymentNote(n,run){
     if(!isPurchase(n))return;
-    let c=null,ord=null,fonte='',prazo='',motivo='',pedidos=[],contratos=[],orders=[];
-    const cfs=[...(n._cfIds||[])];
-    if(cfs.length===1&&payKey(cfs[0])){
-      try{c=await readCF(run,cfs[0]);prazo=c.prazo;contratos=[c.contratoKey];fonte='C.F. — contrato atual';run.stats.contratoDireto++;}catch(e){motivo=e.message;}
+    let c=null,fonte='',prazo='',motivo='',pedidos=[],orders=[],linksConfirmed=false;
+    const cfs=[...new Set([...(n._cfIds||[])].filter(payKey))];
+    let contratos=[...cfs], linked=false, terms=[];
+    try{
+      const l=await readNF(run,n);if(l.loja!==payClean(n.lojaKey))throw Error('Loja da NF não confirmada');
+      pedidos=l.pedidos;linked=true;
+      for(const k of pedidos){const o=await readOrder(run,k);orders.push(o);contratos=[...new Set([...contratos,o.contratoKey])];}
+      linksConfirmed=true;
+    }catch(e){motivo='Vínculos: '+e.message;}
+    if(orders.length) {prazo=[...new Set(orders.map(o=>o.prazo))].join(' | ');fonte='Pedido vinculado';}
+    try{
+      if(!contratos.length)throw Error('Sem contrato identificado');
+      for(const k of contratos)terms.push(await readCF(run,k));
+      if(!prazo){prazo=[...new Set(terms.map(t=>t.prazo))].join(' | ');fonte='C.F. — contrato atual';}
+      if(!linksConfirmed&&pedidos.length)throw Error('Pedidos não confirmados integralmente');
+      if(!terms.every(supportedTerm))throw Error('Modalidade, ciclo, referência ou parcelas do contrato não suportados');
+      if(!terms.every(t=>termSignature(t)===termSignature(terms[0])))throw Error('Condições dos contratos diferentes');
+      if(orders.some(o=>!o.semEspecial||!samePayTerm(o.prazo,terms.find(t=>t.contratoKey===o.contratoKey)?.prazo)))throw Error('Pedido com condição especial ou diferente do contrato atual');
+      c=terms[0]; if(linksConfirmed)motivo='';
+      if(orders.length)run.stats.viaPedido++;else run.stats.contratoDireto++;
+    }catch(e){motivo=[motivo,e.message].filter(Boolean).join(' · ');}
+    let fallback=false;
+    if(!c && !linksConfirmed && cfs.length===1 && terms.length===1 && contratos.length===1 && supportedTerm(terms[0]) &&
+       orders.every(o=>o.semEspecial && samePayTerm(o.prazo,terms[0].prazo)) &&
+       (!prazo||samePayTerm(prazo,terms[0].prazo))){
+      c=terms[0];fallback=true;
     }
-    if(!prazo){
-      try{
-        const l=await readNF(run,n);if(l.loja!==payClean(n.lojaKey))throw Error('Loja divergente no cache de vínculos');
-        pedidos=l.pedidos;if(!pedidos.length)throw Error('Sem pedido vinculado');
-        for(const k of pedidos)orders.push(await readOrder(run,k));
-        contratos=[...new Set(orders.map(o=>o.contratoKey))];prazo=[...new Set(orders.map(o=>o.prazo))].join(' | ');fonte='Pedido vinculado';run.stats.viaPedido++;
-        if(orders.length===1||commonPaymentOrders(orders)&&n._parcelComplete&&n._parcels?.length===1){ord=orders[0];try{c=await readCF(run,ord.contratoKey);}catch(e){motivo=e.message;}}
-        else motivo='Mais de um pedido; cálculo de perda não individualizado';
-      }catch(e){motivo=e.message;}
-    }
-    const ref=c&&(!ord||samePayTerm(ord.prazo,c.prazo)&&ord.semEspecial)&&(pedidos.length<=1||commonPaymentOrders(orders))?({'1':'E','2':'R'}[c.referencia]||''):'';
-    n._payment={prazo,fonte,ref,perda:null,contratos,pedidos,contrato:c,ord,orders,motivo,estimativa:false};
-    n._paymentLabel=prazo?prazo+(ref?'–'+ref:'')+(fonte.startsWith('C.F.')?'*':''):'Não conf.';
-    if(!applyParcelPayments(n))run.stats.pendentes++;
+    // Sem referência confirmada, não inventar E/R. Para prazo DD único conhecido,
+    // comparar as duas referências possíveis; só incluir se antecipado em ambas.
+    const singleDD=!c && /^(\d{1,3})\s*DD$/i.exec(payClean(prazo));
+    const uncertainDD=singleDD && pedidos.length>0 && orders.length===pedidos.length &&
+      orders.every(o=>o.semEspecial && samePayTerm(o.prazo,prazo)) &&
+      !terms.some(t=>t.ciclo!=='NAO'||!samePayTerm(t.prazo,prazo)) &&
+      !/condições dos contratos diferentes/i.test(motivo) ? Number(singleDD[1]):null;
+    const condicaoEspecial=orders.some(o=>o.semEspecial===false);
+    const ref=c?({'1':'E','2':'R'}[c.referencia]||''):'';
+    n._payment={prazo,fonte,ref,perda:null,contratos,pedidos,contrato:c,orders,terms,motivo,linksConfirmed,fallback,uncertainDD,condicaoEspecial,estimativa:false};
+    n._paymentLabel=condicaoEspecial?'Cond. E':prazo?prazo+(ref?'–'+ref:'')+(fonte.startsWith('C.F.')?'*':''):'Não conf.';
+    applyParcelPayments(n);if(['Pendente','Cond. E'].includes(n._audit?.status))run.stats.pendentes++;
   }
-
   function getContext() {
     const form = document.querySelector('#formSearchReport');
     const field = key => form?.querySelector(`#${key}`)?.value?.trim() || '';
@@ -834,7 +937,7 @@
       const note = state.classified.get(nfKey);
       if (note) {
         const confidence = note._category===UNKNOWN ? ' (natureza não identificada)' : note._verified ? '' : ' (classificada por T.N + CFOP; sem confirmação individual)';
-        const tip = `Natureza: ${note._category}${confidence}\n${note._description || ''}${note._logFallback ? `\nConfirmação: ${note._confirmer || '—'} · Criação: ${note._creator || '—'}` : ''}${note._historyError ? `\nHistórico: ${note._historyError}` : ''}${note._category===SERVICE && note._creatorError ? `\nOcorrências: ${note._creatorError}` : ''}`;
+        const tip = `Natureza: ${note._category}${confidence}\n${note._description || ''}${note._payment?.contratos?.length?`\nContratos: ${note._payment.contratos.join(', ')}${note._payment.linksConfirmed?'':' (vínculos não confirmados)'}`:''}${note._audit?`\nPrazo: ${note._audit.status} ${note._audit.reason||''}${note._payment?.motivo?' · '+note._payment.motivo:''}`:''}${note._logFallback ? `\nConfirmação: ${note._confirmer || '—'} · Criação: ${note._creator || '—'}` : ''}${note._historyError ? `\nHistórico: ${note._historyError}` : ''}${note._category===SERVICE && note._creatorError ? `\nOcorrências: ${note._creatorError}` : ''}`;
         if (anchor.title !== tip) anchor.title = tip;
       }
     }
@@ -909,12 +1012,12 @@
       notes.push({
         nfKey:n._nfKey,numero:n.numero,loja:n.lojaKey,tn:n.cofGrupo,cfop:n.cofNf,
         categoria:n._category,estado:status,descricao:n._description||'',
-        erroHistorico:n._historyError||'',erroCriacao:n._category===SERVICE?n._creatorError||'':'',parcelas:n._parcels,parcelasCompletas:n._parcelComplete,duplicadas:n._parcelDuplicates
+        erroHistorico:n._historyError||'',erroCriacao:n._category===SERVICE?n._creatorError||'':'',parcelas:n._parcels,parcelasCompletas:n._parcelComplete,duplicadas:n._parcelDuplicates,devolucoes: n._returns, valoresDevolucao:returnValues(n), valoresDevolucaoOriginais:Object.fromEntries(RETURN_FIELDS.map(k=>[k,[...(n._returnAmounts?.[k]||[])]])), linhasDevolucao:n._returnRows, auditoriaPrazo:n._audit
       });
     }
-    const data={versao:'2.3.3',geradoEm:new Date().toISOString(),total:report.notes.length,tempoConferenciaMs:report.processingMs,consultasIndisponiveis:report.historyUnavailable,
+    const data={versao:'2.3.9',geradoEm:new Date().toISOString(),total:report.notes.length,tempoConferenciaMs:report.processingMs,consultasIndisponiveis:report.historyUnavailable,
       contagem:counts,combinacoes:[...byCombo.values()],notas:notes,
-      parcelas:report.parcelStats,prazos:report.paymentStats,compras:report.notes.filter(isPurchase).map(n=>({nfKey:n._nfKey,numero:n.numero,loja:n.lojaKey,emissao:n.dataEmissao,recebimento:n.dataRecebimento,vencimento:n._firstDue,cf:[...n._cfIds],pagamento:n._payment,parcelas:n._parcels}))};
+      parcelas:report.parcelStats,prazos:report.paymentStats,compras:report.notes.filter(isPurchase).map(n=>({nfKey:n._nfKey,numero:n.numero,loja:n.lojaKey,emissao:n.dataEmissao,recebimento:n.dataRecebimento,vencimento:n._firstDue,cf:[...n._cfIds],pagamento:n._payment,auditoria:n._audit,parcelas:n._parcels}))};
     const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'text/plain;charset=utf-8'}));
     const a=document.createElement('a');a.href=url;
     a.download=`Bluesoft_958_Classificacao_${new Date().toISOString().replace(/[:.]/g,'-')}.txt`;
@@ -933,15 +1036,138 @@
       historyUnavailable:notes.filter(n=>n._historyError).length};
   }
 
+  // Somente a coluna Notas originadas ou links identificados explicitamente nessa tabela.
+  function originatedLinks(doc){
+    const out=new Map();
+    for(const table of doc.querySelectorAll('table')){
+      const rows=[...table.rows];
+      const header=rows.find(r=>[...r.cells].some(c=>c.tagName==='TH'&&payNorm(c.textContent)==='notas originadas'));
+      if(!header)continue;
+      let idx=0;for(const c of header.cells){if(payNorm(c.textContent)==='notas originadas')break;idx+=c.colSpan||1;}
+      const candidates=new Set();
+      for(const row of rows.slice(rows.indexOf(header)+1)){
+        let pos=0;
+        for(const c of row.cells){const span=c.colSpan||1;if(pos<=idx&&idx<pos+span&&c.tagName==='TD')for(const a of c.querySelectorAll('a'))if(a.closest('table')===table)candidates.add(a);pos+=span;}
+      }
+      for(const a of table.querySelectorAll('a[title]'))if(a.closest('table')===table&&/nota originada/.test(payNorm(a.title)))candidates.add(a);
+      for(const a of candidates){
+        const js=a.getAttribute('onclick')||'',href=a.getAttribute('href')||'';
+        const m=js.match(/\bvisualizarNotaDeOrigem\s*\(\s*['"]?(\d+)['"]?\s*\)/i)||js.match(/consultaNotaFiscal\/visualizar\.action\?nfKey=(\d+)/i)||href.match(/consultaNotaFiscal\/visualizar\.action\?nfKey=(\d+)/i);
+        if(m&&payKey(m[1]))out.set(m[1],{nfKey:m[1],numero:payClean(a.textContent)||m[1]});
+      }
+    }
+    return out.size?[...out.values()]:null;
+  }
+  // Valores de devolução são por NF, não por AP. Zero nas demais parcelas não é conflito.
+  // Dois valores não zerados distintos permanecem pendentes: não há base para somar ou escolher.
+  function returnAmount(n,key){
+    const values=[...(n._returnAmounts?.[key]||[])].filter(Number.isFinite);
+    const nonzero=[...new Set(values.filter(v=>v!==0).map(v=>Math.round(v*100)/100))];
+    return nonzero.length===1?nonzero[0]:nonzero.length===0&&values.includes(0)?0:null;
+  }
+  function returnValues(n){return RETURN_FIELDS.map(k=>returnAmount(n,k));}
+  function returnTitleNumber(heading){
+    const m=payClean(heading).match(/nota\s+fiscal\s*(?:n[º°o.]?\s*)?(\d+)(?:\s*[-/]\s*(\d+))?/i);
+    return m?[String(Number(m[1])),m[2]?String(Number(m[2])):'']:null;
+  }
+  function returnIdentity(doc,key,numero){
+    const ids=[...doc.querySelectorAll('input[name="nfKey"],input#nfKey')].map(e=>payClean(e.value)).filter(Boolean);
+    const heading=payClean(doc.querySelector('#descricaoNotaFiscal')?.textContent);
+    const actual=returnTitleNumber(heading), expected=payClean(numero).match(/^(\d+)(?:\s*[-/]\s*(\d+))?$/);
+    if(!heading)throw Error('Título da NF não localizado');
+    if(ids.length&&ids.some(id=>id!==key))throw Error('nfKey divergente no HTML');
+    if(expected&&actual&&(actual[0]!==String(Number(expected[1]))||expected[2]&&actual[1]&&actual[1]!==String(Number(expected[2]))))throw Error('Número/série divergente no título: '+heading);
+    if(!ids.length&&(!actual||!expected||expected[2]&&!actual[1]))throw Error('Identidade da NF não confirmada: '+heading);
+    return heading;
+  }
+  function returnDetail(doc,link){
+    const heading=returnIdentity(doc,link.nfKey,link.numero);
+    let cfop=payClean(doc.querySelector('#tdCfop')?.textContent);
+    if(!cfop)for(const table of doc.querySelectorAll('table')){
+      const rows=[...table.rows];const hi=rows.findIndex(r=>[...r.cells].some(c=>c.tagName==='TH'&&/cfop/.test(payNorm(c.textContent))));
+      if(hi<0)continue;
+      let idx=0;for(const c of rows[hi].cells){if(/cfop/.test(payNorm(c.textContent)))break;idx+=c.colSpan||1;}
+      const row=rows[hi+1];if(!row)continue;let pos=0;
+      for(const c of row.cells){const span=c.colSpan||1;if(pos<=idx&&idx<pos+span){cfop=payClean(c.textContent);break;}pos+=span;}
+      if(cfop)break;
+    }
+    const h=payNorm(heading),f=payNorm(cfop);
+    const titleDev=/\b(?:nota fiscal de devolucao|devolucao de compra|devolucao de mercadoria|devolucao ao fornecedor)\b/.test(h);
+    const cfopDev=/\bdevolucao\b/.test(f);
+    // Natureza expressa no título é evidência do tipo. CFOP ausente não apaga o vínculo;
+    // se o CFOP não confirma, indicar isso explicitamente, sem afirmar status fiscal.
+    const dev=titleDev||(/\bdevolucao\b/.test(h)&&cfopDev);
+    return {...link,heading,cfop,dev,tipo:/no ato/.test(h)?'No ato':/apos/.test(h)?'Após':'Devolução',aviso:dev&&!cfopDev?'CFOP não confirmado pelo texto':!dev&&cfopDev?'CFOP indica devolução; natureza não confirmada':''};
+  }
+  async function prepareReturns(report){
+    const missing=report.notes.filter(n=>returnValues(n).some(v=>v===null));
+    const notes=report.notes.filter(n=>RETURN_FIELDS.some(k=>[...(n._returnAmounts?.[k]||[])].some(v=>Number.isFinite(v)&&v!==0)));
+    // Uma inconsistência não impede a impressão, nem mesmo quando não há valores confirmados.
+    const run=paymentRun();let i=0,done=0;
+    const memo=new Map();
+    await Promise.all(Array.from({length:Math.min(3,notes.length)},async()=>{
+      while(i<notes.length&&report.generation===state.generation){
+        const n=notes[i++];
+        if(n._returns?.complete){done++;continue;}
+        const entries=[],errors=[],candidates=[],unchecked=[];
+        try{
+          const links=n._originLinks||await payGet(run,noteLink(n._nfKey).split('?')[0],{nfKey:n._nfKey},doc=>{
+            returnIdentity(doc,n._nfKey,text(n.numero));
+            const links=originatedLinks(doc);
+            if(!links)throw Error('Nenhum link localizado na coluna Notas originadas');
+            return links;
+          });
+          candidates.push(...links);
+          for(const link of links){
+            if(report.generation!==state.generation)break;
+            try{
+              if(!memo.has(link.nfKey))memo.set(link.nfKey,payGet(run,noteLink(link.nfKey).split('?')[0],{nfKey:link.nfKey},doc=>returnDetail(doc,link)));
+              const item=await memo.get(link.nfKey);if(item.dev)entries.push(item);
+              if(item.aviso){errors.push(`${link.numero}: ${item.aviso}`);if(!item.dev)unchecked.push({...link,motivo:item.aviso});}
+            }catch(e){errors.push(`${link.numero}: ${e.message}`);unchecked.push({...link,motivo:e.message});}
+          }
+          if(!entries.length)errors.push('Nenhuma nota de devolução confirmada');
+        }catch(e){errors.push(e.message);}
+        n._returns={entries,candidates,unchecked,errors,complete:!errors.length};
+        done++;if(report.generation===state.generation)setProgress(`Devoluções: ${done}/${notes.length} NFs · ${run.stats.http} GET`);
+      }
+    }));
+    if(report.generation!==state.generation)throw Error('Consulta substituída.');
+    return {...report,notes,mode:'returns',returnMissing:missing};
+  }
+  function compactPrint(report){
+    const notes=[...report.notes].sort(compareNumber),c=report.context;
+    const fmt=v=>Number.isFinite(v)?currency.format(v):'—';
+    const cell=(v,cl='')=>`<td class="${cl}">${htmlSafe(v)}</td>`;
+    const link=(key,label)=>`<a href="${htmlSafe(noteLink(key))}" target="_blank" rel="noopener">${htmlSafe(label)}</a>`;
+    const total=notes.reduce((a,n)=>a+(parseMoney(n.valorTotalNota)||0),0);
+    const headings=['NF original','Loja','Fornecedor','Receb.','Valor NF','NF devolução','No ato','Após'];
+    const widths=[10,5,23,10,13,15,12,12];
+    const body=notes.map(n=>{
+      const [a,b]=returnValues(n),ret=n._returns||{};
+      const nums=[...(ret.entries||[]).map(x=>link(x.nfKey,x.numero)),...(ret.unchecked||[]).map(x=>link(x.nfKey,x.numero)+' (?)')].join(', ');
+      return `<tr><td>${link(n._nfKey,text(n.numero))}</td>${cell(text(n.lojaKey))}${cell(text(n.nomeAbreviadoPessoa))}${cell(text(n.dataRecebimento))}${cell(fmt(parseMoney(n.valorTotalNota)),'cln-money')}<td>${nums||'Não conf.'}${ret.errors?.length?' <span class="cln-loss">*</span>':''}</td>${cell(fmt(a),'cln-money')}${cell(fmt(b),'cln-money')}</tr>`;
+    }).join('');
+    const totals=`No ato: ${fmt(notes.reduce((a,n)=>a+(returnValues(n)[0]??0),0))} · Após: ${fmt(notes.reduce((a,n)=>a+(returnValues(n)[1]??0),0))}`;
+    const missing=report.returnMissing||[];
+    const pendingLinks=notes.filter(n=>n._returns?.errors?.length);
+    const linkWarn=pendingLinks.length?`<p class="cln-print-note"><b>Vínculos pendentes (${pendingLinks.length} NF(s)):</b> ${pendingLinks.map(n=>`${htmlSafe(text(n.numero))} (LJ ${htmlSafe(text(n.lojaKey))}): ${htmlSafe(n._returns.errors.join('; '))}`).join(' · ')}.</p>`:'';
+    const warn=missing.length?`<p class="cln-print-note cln-loss"><b>Atenção:</b> ${missing.length} NF(s) com valores ausentes/conflitantes. Totais parciais; — = valor não confirmado. NFs pendentes: ${htmlSafe(missing.map(n=>text(n.numero)+' (LJ '+text(n.lojaKey)+')').join(', '))}.</p>`:'';
+    return `<style>.cln-compact{font-size:9px;line-height:1.25}.cln-compact th,.cln-compact td{padding:4px 3px}.cln-compact a{color:inherit;text-decoration:none}</style><header class="cln-report-title"><h2>Notas com devolução</h2><div class="cln-report-info">Loja: ${htmlSafe(c.loja)} · Recebimento: ${htmlSafe(c.recebimento)}${c.emissao?' · Emissão: '+htmlSafe(c.emissao):''}${report.goodsOnly?' · Apenas Mercadorias':''}</div><div class="cln-report-info">${notes.length} NF(s) · Total NF: ${fmt(total)} · ${htmlSafe(totals)}${missing.length?' · PARCIAL':''}</div></header><table class="cln-report-table cln-compact"><colgroup>${widths.map(w=>`<col style="width:${w}%">`).join('')}</colgroup><thead><tr class="cln-heading">${headings.map(x=>`<th>${x}</th>`).join('')}</tr></thead><tbody>${body||'<tr><td colspan="8">Nenhuma devolução com valor confirmado.</td></tr>'}</tbody></table><div class="cln-total-general">${htmlSafe(totals)}${missing.length?' · PARCIAL':''}</div><p class="cln-print-note">Valores por NF original, conforme relatório 958; não rateados entre notas originadas. Período da NF recebida, não da emissão da devolução. * Vínculo incompleto; (?) = nota originada ainda não confirmada como devolução. Status fiscal não verificado. Rose ${VERSION}.</p>${warn}${linkWarn}`;
+  }
+  function includeDivergence(n){const a=n._audit;return !!a&&(a.status==='Cond. E'||a.divergent&&['Desfavorável','Mista','Alterada'].includes(a.status));}
   function printHtml(report) {
+    if(report.mode==='returns')return compactPrint(report);
+    const divergence=report.mode==='divergence';
     const c = report.context;
     const s = reportStats(report);
     const ps=report.parcelStats||parcelStats(report.notes);
     const header = `<header class="cln-report-title">
-      <h2>Consulta de notas fiscais recebidas${report.goodsOnly?' — Somente Mercadorias':''}</h2>
+      <h2>${divergence?'Divergências de prazo de pagamento':'Consulta de notas fiscais recebidas'}${report.goodsOnly?' — Somente Mercadorias':''}</h2>
       <div class="cln-report-info"><b>Loja:</b> ${htmlSafe(c.loja)} &nbsp; <b>Tipo do filtro:</b> ${htmlSafe(c.tipo)} &nbsp; <b>Recebimento:</b> ${htmlSafe(c.recebimento)}${c.emissao ? ` &nbsp; <b>Emissão:</b> ${htmlSafe(c.emissao)}` : ''}</div>
       <div class="cln-report-info"><b>${report.notes.length} notas fiscais</b> · ${ps.parcelas} parcelas identificadas · ${report.sourceRows} linhas de origem · <b>Total NF: ${currency.format(report.total)}</b> · ${htmlSafe(c.generated)}</div>
       <div class="cln-report-counts"><b>Mercadorias:</b> ${s.Mercadorias}${report.goodsOnly?' · Somente compras e bonificações do grupo Mercadorias':` · <b>Transferências entre lojas:</b> ${s[TRANSFER]} · <b>Despesas:</b> ${s.Despesas} · <b>NFS-e:</b> ${s[SERVICE]} · <b>Outras operações:</b> ${s[OTHER]}${s[UNKNOWN] ? ` · <b>Natureza não identificada:</b> ${s[UNKNOWN]}` : ''}`}</div>
+      ${divergence?`<div class="cln-report-info">Desfavoráveis: ${report.notes.filter(n=>n._audit.status==='Desfavorável').length} · Mistas: ${report.notes.filter(n=>n._audit.status==='Mista').length} · Alteradas: ${report.notes.filter(n=>n._audit.status==='Alterada').length} · Cond. E (conferir): ${report.notes.filter(n=>n._audit.status==='Cond. E').length} · Favoráveis omitidas: ${report.auditFavorable||0} · Não concluídas (fora do filtro): ${report.auditPending||0}</div>`:''}
     </header>`;
 
     // Colunas calculadas somente na impressão: não se mexe na estrutura da SlickGrid.
@@ -961,7 +1187,7 @@
     const colgroup = `<colgroup>${columns.map(col =>
       `<col style="width:${((portraitWeights[col.key] || 6) * 100 / totalWeight).toFixed(3)}%">`
     ).join('')}</colgroup>`;
-    const headings = columns.map(col => `<th>${col.key==='_paymentLabel'?'Prazo<br>Pgto.':col.key==='_lostLabel'?'Δ':col.key==='dataRecebimento'?'Receb.':col.key==='dataEmissao'?'Emissão':col.key==='descontoFinanceiro'?'Desc.<br>Finan.':col.key==='_parcelAmount'?'Valor<br>parcela':htmlSafe(col.label)}</th>`).join('');
+    const headings = columns.map(col => `<th>${col.key==='_paymentLabel'?'Prazo<br>Pgto.':col.key==='_lostLabel'?(divergence?'Δ C.':'Δ'):col.key==='dataRecebimento'?'Receb.':col.key==='dataEmissao'?'Emissão':col.key==='descontoFinanceiro'?'Desc.<br>Finan.':col.key==='_parcelAmount'?'Valor<br>parcela':htmlSafe(col.label)}</th>`).join('');
     const parcelRow=(note,p,index)=>`<tr class="${index?'cln-parcel-cont':'cln-parcel-first'}">${columns.map(col=>{
       const key=col.key;
       if(key==='_parcelLabel')return `<td class="cln-pay${p.conflict?' cln-loss':''}" title="${p.conflict?'Numeração ausente ou conflitante; conferir na origem':''}">${htmlSafe(p.label)}</td>`;
@@ -970,8 +1196,13 @@
       if(key==='apKey')return `<td>${htmlSafe(p.ap||'—')}</td>`;
       if(key==='_paymentLabel'||key==='_lostLabel'){
         if(!isPurchase(note))return '<td></td>';
-        const pay=note._payment||{}, loss=p.perda, title=htmlSafe([pay.fonte,pay.prazo,pay.ref==='E'?'Referência do contrato atual: emissão':pay.ref==='R'?'Referência do contrato atual: recebimento':'',pay.contratos?.join(', '),pay.pedidos?.join(', '),loss?`Prazo efetivo: ${loss.efetivo} d; emissão até recebimento: ${loss.entrega} d; antecipação teórica: ${loss.antecipacao} d`:p.motivo].filter(Boolean).join(' | '));
-        return `<td class="cln-pay ${key==='_lostLabel'?'cln-delta':''} ${key==='_lostLabel'&&loss&&loss.perdidos>0?'cln-loss':''}" title="${title}">${htmlSafe(key==='_paymentLabel'?(p.prazoLabel||''):(p.lostLabel||'—'))}</td>`;
+        const pay=note._payment||{}, loss=p.perda, title=htmlSafe([pay.fonte,pay.prazo,pay.ref==='E'?'Referência do contrato atual: emissão':pay.ref==='R'?'Referência do contrato atual: recebimento':'',pay.contratos?.join(', '),pay.pedidos?.join(', '),loss?`Prazo efetivo: ${loss.efetivo} d; emissão até recebimento: ${loss.entrega} d; antecipação teórica: ${loss.antecipacao} d`:p.motivo,note._audit?.estimated?'Estimativa, vínculo ou referência não confirmado':'',p.motivo].filter(Boolean).join(' | '));
+        const signed=d=>d>0?'+'+d:String(d);
+        const delta=p.contractDelta!==null&&p.contractDelta!==undefined?signed(p.contractDelta):p.deltaRange?(p.deltaRange[0]===p.deltaRange[1]?signed(p.deltaRange[0]):p.deltaRange.map(signed).join('/')):'—';
+        const label=key==='_paymentLabel'?((p.prazoLabel||'')+(!index&&pay.contratos?.length>1?' · '+pay.contratos.length+' C.F.':'')):(divergence?delta:p.lostLabel||'—');
+        const status='';
+        const negative=divergence?(p.contractDelta<0||p.deltaRange?.[1]<0):loss?.perdidos>0||(!loss&&/^~[1-9]/.test(p.lostLabel||''));
+        return `<td class="cln-pay ${key==='_lostLabel'?'cln-delta':''} ${key==='_lostLabel'&&p.deltaRange?'cln-delta-range':''} ${key==='_lostLabel'&&negative?'cln-loss':''}" title="${title}">${htmlSafe(label)}${status}</td>`;
       }
       if(index)return key==='numero'?`<td class="cln-cont-marker" title="Continuação da NF ${htmlSafe(text(note.numero))}">↳</td>`:'<td></td>';
       let value=text(note[key])||'—';
@@ -1008,14 +1239,14 @@
 
     return `${header}
       ${makeTable('Mercadorias', goods, goodsBody)}
-      ${report.goodsOnly?'':`${makeTable('Transferências entre lojas', transfers, ns => ns.map(n=>noteBlock(n)))}
+      ${report.goodsOnly||divergence?'':`${makeTable('Transferências entre lojas', transfers, ns => ns.map(n=>noteBlock(n)))}
       ${makeTable('Despesas', expenses, ns => ns.map(n=>noteBlock(n)))}
       ${makeTable('NFS-e — Notas fiscais de serviços', report.notes.filter(n=>n._category===SERVICE).sort(compareNumber), ns=>ns.map(n=>noteBlock(n)))}
       ${makeTable(OTHER, report.notes.filter(n=>n._category===OTHER).sort(compareNumber), ns=>ns.map(n=>noteBlock(n)))}
       ${report.notes.some(n=>n._category===UNKNOWN)?makeTable(UNKNOWN,report.notes.filter(n=>n._category===UNKNOWN).sort(compareNumber),ns=>ns.map(n=>noteBlock(n))):''}`}
       <section class="cln-final-summary"><div class="cln-total-general">TOTAL GERAL — ${report.notes.length} NF(s) · ${ps.parcelas} parcela(s) identificada(s) · ${currency.format(report.total)}</div>
       <p class="cln-print-note">NF e valores totais contabilizados uma vez por nfKey; ↳ = continuação da mesma NF. Parcelas numeradas são ordenadas e o denominador usa o total informado ou observado na consulta. ! = numeração ausente/conflitante, excluída da contagem quando ambígua; — = sem informação ou cálculo não aplicável. ${ps.alertas?`${ps.alertas} linha(s) com alerta de identificação. `:''}${ps.notasIncompletas?`${ps.notasIncompletas} NF(s) com sequência incompleta/ambígua. `:''}${ps.duplicadas?`${ps.duplicadas} linha(s) financeira(s) idêntica(s) consolidadas. `:''}* no Nº NF = natureza presumida; ? = natureza não identificada. Criação e confirmação não são liberações. Vencimento: vermelho = passado, amarelo = hoje, verde = futuro (não indica pagamento). Indisp. = histórico indisponível.</p>
-      <p class="cln-print-note"><b>Legenda de prazos:</b> DD = da data; FM = fora mês; FQ = fora quinzena; FD = fora dezena; FS = fora semana; AV = à vista; E = emissão; R = recebimento (referência do contrato atual); * no prazo = C.F. da grade/contrato atual sem conferência individual do pedido; Δ = dias de prazo perdidos por parcela: diferença positiva entre vencimento teórico pela data de recebimento e vencimento real. DD = recebimento + dias; FM = fim do mês do recebimento + dias (regra estimada); ~ indica estimativa. Parcelamentos só calculados quando a sequência completa coincide com o contrato; condições históricas/especiais podem alterar a comparação. Não somar perdas entre parcelas. — = não confirmado/não aplicável.</p>
+      <p class="cln-print-note"><b>Legenda de prazos:</b> DD = da data; FM = fora mês; FQ = fora quinzena; FD = fora dezena; FS = fora semana; AV = à vista; E = emissão; R = recebimento (referência do contrato atual); * no prazo = C.F. da grade/contrato atual sem conferência individual do pedido; Δ = dias de prazo perdidos por parcela: diferença positiva entre vencimento teórico pela data de recebimento e vencimento real. DD = recebimento + dias; FM = fim do mês do recebimento + dias (regra estimada); ~ indica estimativa. ${divergence?'Δ C. = vencimento real menos vencimento contratual, em dias; negativo = antecipado, positivo = prorrogado. Faixa = comparação com todos os vencimentos negociados quando recebida parcela única, ou com E/R quando a referência não está confirmada. DD? = referência não confirmada; somente antecipação nas duas bases entra no filtro. Favoráveis não impressas. Sem média ou compensação entre parcelas.':'Δ por parcela compara com o prazo único negociado ou a sequência correspondente; faixa = comparação com todos os vencimentos negociados quando recebida parcela única.'}  múltiplos C.F. aparecem ao lado do prazo; DD? = referência E/R não confirmada, Δ operacional estimado pela data do recebimento; * também indica cálculo estimado com vínculos não confirmados; condições históricas/especiais podem alterar a comparação. Cond. E = pedido indica condição especial; incluída para conferência, não é divergência de prazo confirmada. Δ não calculado. Não somar perdas entre parcelas. — = não confirmado/não aplicável.</p>
       ${printReceberSummary(report)}</section>`;
   }
 
@@ -1038,6 +1269,7 @@
       .cln-report-table .cln-document{white-space:nowrap;overflow-wrap:normal;word-break:normal;font-size:6.5px;letter-spacing:-.05px;font-variant-numeric:tabular-nums}
       .cln-report-table .cln-date-compact{white-space:nowrap;overflow-wrap:normal;word-break:normal;text-align:center;font-size:6.5px;letter-spacing:-.1px}
       .cln-report-table .cln-delta{white-space:nowrap;overflow-wrap:normal;padding-left:.5px;padding-right:.5px}
+      .cln-report-table .cln-delta-range{white-space:normal;overflow-wrap:anywhere}
       .cln-report-table .cln-loss{color:#8e1616;font-weight:700}
       .cln-report-table .cln-print-due{text-align:center;white-space:nowrap}
       .cln-report-table .cln-date-vencida{background:#ffd7d7;color:#8e1616;font-weight:700}
@@ -1068,7 +1300,6 @@
       .cln-receber-summary tfoot tr:last-child td{background:#d5e5f3}
     `;
   }
-
   function printReport(report) {
     const frame = document.createElement('iframe');
     frame.style.cssText = 'position:fixed;left:-10000px;top:-10000px;width:1px;height:1px;border:0';
@@ -1076,7 +1307,7 @@
     const doc = frame.contentDocument;
     if (!doc) {frame.remove(); throw new Error('Não foi possível abrir o documento de impressão.');}
     doc.open();
-    doc.write(`<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>NF Recebidas — Consolidado</title><style>${printStyles()}</style></head><body>${printHtml(report)}</body></html>`);
+    doc.write(`<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>NF Recebidas — Rose ${VERSION}</title><style>${printStyles()}</style></head><body>${printHtml(report)}</body></html>`);
     doc.close();
     let cleaned = false;
     const cleanup = () => {if (cleaned) return; cleaned=true; setTimeout(() => frame.remove(),300);};
@@ -1124,15 +1355,26 @@
       btn.innerHTML = '<i class="fa fa-clock-o"></i> Preparando impressão...';
     }
     state.queuedPrint = true;
-    const goodsOnly = state.printGoodsOnly;
+    const goodsOnly = state.printGoodsOnly, mode=state.printMode;
     const printGeneration=state.generation;
     try {
       setProgress(state.inflight ? 'Conferindo natureza e usuários das notas...' : 'Aguardando carregar e conferir as notas...');
       const report = await waitForAutoReport();
       if(report.generation!==printGeneration)throw new Error("A busca foi substituída; clique em imprimir novamente.");
-      state.queuedPrint = false;
-      setProgress('Natureza, históricos e prazos concluídos. Abrindo impressão...');
-      printReport(selectPrintReport(report, goodsOnly));
+      setProgress('Natureza, históricos e prazos concluídos. Preparando impressão...');
+      let selected=selectPrintReport(report,goodsOnly);
+      if(mode==='returns')selected=await prepareReturns(selected);
+      if(mode==='divergence'){
+        const purchases=selected.notes.filter(isPurchase),notes=purchases.filter(includeDivergence);
+        const auditFavorable=purchases.filter(n=>n._audit?.status==='Favorável').length;
+        const auditPending=purchases.filter(n=>!n._audit||n._audit.status==='Pendente').length;
+        if(!notes.length)throw Error(`Nenhuma divergência desfavorável, mista, alterada ou condição especial identificada. ${auditFavorable} favorável(is) omitida(s); ${auditPending} compra(s) sem conclusão.`);
+        selected={...selected,notes,mode,auditPending,auditFavorable,sourceRows:notes.reduce((a,n)=>a+n._sourceRowCount,0),total:notes.reduce((a,n)=>a+(parseMoney(n.valorTotalNota)||0),0),parcelStats:parcelStats(notes),historyUnavailable:notes.filter(n=>n._historyError).length};
+      }
+      if(report.generation!==state.generation)throw Error('Consulta substituída.');
+      printReport(selected);
+      state.queuedPrint=false;
+      setProgress('Impressão aberta.');
     } catch (error) {
       setProgress(`Não foi possível imprimir: ${error.message}`, true);
       alert(`Não foi possível imprimir: ${error.message}`);
@@ -1150,9 +1392,9 @@
     const style = document.createElement('style');
     style.id = `${PREFIX}styles`;
     style.textContent = `
-      #cln-nf-tools{display:inline-flex;gap:6px;margin-right:8px;vertical-align:middle;align-items:center}
+      #cln-nf-tools{display:inline-flex;flex-wrap:wrap;gap:6px;margin-right:8px;vertical-align:middle;align-items:center}
       #cln-nf-tools button{font-weight:700}
-      #cln-nf-goods-label{display:inline-flex;align-items:center;gap:5px;margin:0;padding:4px 7px;border:1px solid #c7d5df;border-radius:3px;white-space:nowrap;font-size:12px;font-weight:600;cursor:pointer}
+      #cln-nf-goods-label,#cln-nf-div-label,#cln-nf-return-label{display:inline-flex;align-items:center;gap:5px;margin:0;padding:4px 7px;border:1px solid #c7d5df;border-radius:3px;white-space:nowrap;font-size:12px;font-weight:600;cursor:pointer}
       #cln-nf-goods-only{margin:0;cursor:pointer}
       #cln-nf-progress{font-size:11px;color:#236184;max-width:290px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-block}
       #cln-nf-progress.cln-error{color:#af2828;font-weight:700}
@@ -1169,17 +1411,23 @@
     installStyles();
     const controls = document.createElement('span');
     controls.id = `${PREFIX}tools`;
+    controls.dataset.roseVersion=VERSION;
     controls.innerHTML = `
       <button type="button" class="btn btn-info" id="cln-nf-show"><i class="fa fa-calendar-check-o"></i> Conferência na tabela</button>
       <button type="button" class="btn btn-default" id="cln-nf-print"><i class="fa fa-print"></i> Imprimir relatório</button>
       <label id="cln-nf-goods-label" title="Somente na impressão: inclui compras e bonificações do grupo Mercadorias. Totais e resumo seguem o filtro."><input type="checkbox" id="cln-nf-goods-only"${state.printGoodsOnly?' checked':''}> Apenas Mercadorias</label>
+      <label id="cln-nf-div-label" title="Somente divergências comerciais de prazo/parcelamento"><input type="checkbox" id="cln-nf-div-only"${state.printMode==='divergence'?' checked':''}> Só pzo diverg.</label>
+      <label id="cln-nf-return-label" title="Somente notas recebidas com valores de devolução"><input type="checkbox" id="cln-nf-return-only"${state.printMode==='returns'?' checked':''}> Só com Devolução</label>
       <button type="button" class="btn btn-default" id="cln-nf-diagnostic" title="Baixar diagnóstico de classificação TXT (sem novas consultas)"><i class="fa fa-download"></i> Diagnóstico</button>
       <button type="button" class="btn btn-default" id="cln-nf-refresh-pay" title="Limpa o cache de prazos de 30 dias e reconfere o resultado atual"><i class="fa fa-refresh"></i> Atualizar prazos</button>
-      <span id="cln-nf-progress" aria-live="polite" title=""></span>`;
+      <span id="cln-nf-progress" aria-live="polite" title=""></span><small title="Versão ativa da Query Viewer da Rose" style="color:#637485;font-size:10px">v${VERSION}</small>`;
     footer.insertBefore(controls, footer.querySelector('#btn-exportar') || null);
     controls.querySelector('#cln-nf-show').onclick = showOnTable;
     controls.querySelector('#cln-nf-print').onclick = onPrint;
     controls.querySelector('#cln-nf-goods-only').onchange = e=>{state.printGoodsOnly=e.target.checked;};
+    const div=controls.querySelector('#cln-nf-div-only'),ret=controls.querySelector('#cln-nf-return-only');
+    div.onchange=()=>{state.printMode=div.checked?'divergence':'all';ret.checked=false;};
+    ret.onchange=()=>{state.printMode=ret.checked?'returns':'all';div.checked=false;};
     controls.querySelector('#cln-nf-diagnostic').onclick = downloadClassificationDiagnostic;
     controls.querySelector('#cln-nf-refresh-pay').onclick = async()=>{
       if(state.building||state.searchPending||state.queuedPrint||state.inflight){alert('Aguarde a consulta atual terminar.');return;}
@@ -1288,10 +1536,12 @@
   }
 
   function start() {
+    const previous=document.getElementById(`${PREFIX}tools`);
+    if(previous&&previous.dataset.roseVersion!==VERSION){alert('Rose '+VERSION+': outra versão já está ativa nesta tela. Desative a versão antiga (Tampermonkey ou Loader) e recarregue.');return;}
     install();
     installListeners();
     checkAutoRead();
-    console.info('[CLN NF] v2.3.3 ativa. JSON original, NFS-e, ocorrências por fluxo e impressão A4 retrato.');
+    console.info('[CLN NF] v2.3.9 ativa. JSON original, NFS-e, ocorrências por fluxo e impressão A4 retrato.');
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, {once:true});
   else start();

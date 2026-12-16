@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bluesoft • Central de Auditoria
 // @namespace    clncentral/bluesoft-central-auditoria
-// @version      0.1.29
+// @version      0.1.31
 // @description  Auditoria comercial e fiscal independente, somente leitura.
 // @author       CLN Central
 // @match        https://erp.bluesoft.com.br/flex/operacao/consultaErrosImportacaoNfe/index.action*
@@ -13,7 +13,7 @@
 (() => {
     'use strict';
     if (document.getElementById('cln-ca-link')) return;
-    const VERSION = '0.1.29';
+    const VERSION = '0.1.31';
     const BASE = '/flex/erp-app/areas/fiscal/regras-fiscais/regras';
     const CONFIG = Object.freeze({ uf: 'SP', lojaRamo: 'VAREJO', paralelas: 2, timeout: 30000, toleranciaPercentual: 0.01, origemInformativa: true, ipiInformativo: false, toleranciaIPI: 0.0001 });
     // Conversões restritas a compras para revenda, por item; não usar o CFOP global da NF.
@@ -80,7 +80,31 @@
         if(c?.v!==1||!Number.isFinite(c.coletadoEm)||c.coletadoEm>Date.now()||Date.now()-c.coletadoEm>=3600000||!Array.isArray(c.linhas))return [];
         return c.linhas.filter(l=>l?.ativo===true&&typeof l.comprador==='string').map(l=>l.comprador.trim()).filter(n=>n&&norm(n)!=='REGINALDO'&&norm(n)!=='REGINALDO S MARTINS');
     }
+    // 0.1.31: excluir canceladas pela evidência local antes de auditar/compor saldo.
+    const normalCancelamentoCA = s => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/\s+/g,' ').trim();
+    function canceladasCacheCA(){
+        const c=storageGet('cln:sefaz-independente:resultados:v1',null), agora=Date.now();
+        return new Set(c?.v===1&&Array.isArray(c.r)?c.r.filter(r=>Array.isArray(r)&&r.length===3&&positiveId(r[0])&&r[1]==='C'&&Number.isFinite(r[2])&&r[2]<=agora&&agora-r[2]<365*24*3600e3).map(r=>String(r[0])):[]);
+    }
+  function iconeCanceladoCA(el) {
+    const label=[el.getAttribute('title'),el.getAttribute('alt')].map(normalCancelamentoCA);
+    const fontes=[el.getAttribute('src'),el.getAttribute('normalicon')];
+    return fontes.some(src=>/(?:^|\/)status_nota_fiscal_cancelada\.png(?:[?#]|$)/i.test(String(src||''))) || label.some(t=>/^(?:nota fiscal cancelada|nf-e cancelada|cancelada pelo emitente na sefaz|nota fiscal cancelada pelo emitente na sefaz|nota fiscal fechada\s*[-–]\s*cancelada na sefaz|cancelada na sefaz)(?:[.!])?$/.test(t));
+  }
+  function logCanceladoCA(tr) {
+    const id=String(tr.id||''); if(!positiveId(id)) return false;
+    const log=tr.nextElementSibling;
+    if(!log||log.id!==`log_${id}`||!log.classList.contains('logs')) return false;
+    // Exige mensagem positiva explícita na própria nota, não busca palavras soltas.
+    const mensagens=[...log.querySelectorAll('li')].map(li=>normalCancelamentoCA(`${li.getAttribute('title')||''} ${li.textContent||''}`));
+    return (mensagens.some(t=>/cancelamento\s+de\s+nf[\s.\-]*e\s+homologado/.test(t))&&mensagens.some(t=>/nao\s+pode\s+ser\s+recebida[\s\S]{0,280}cancelada\s+na\s+sefaz/.test(t))) || [...log.querySelectorAll('img[title],img[alt],img[src]')].some(iconeCanceladoCA);
+  }
+  function evidenciaCancelamentoCA(tr) {
+    return [...tr.querySelectorAll('td.colunaDeStatus img, .iconeNota img')].some(iconeCanceladoCA)||logCanceladoCA(tr);
+  }
+
     function mapear(root = document, comercial = false) {
+        const canceladas=canceladasCacheCA();
         const mapped = new Map(), skipped = [], invalid = [], duplicates = new Set(), excluidasComprador = [];
         let total = 0;
         for (const row of root.querySelectorAll('tr')) {
@@ -104,6 +128,7 @@
             if (!comercial && acesso && !acesso.startsWith('35')) {skipped.push({...registro,motivo:'UF de origem diferente de SP'});continue;}
             if (!comercial && natureza && !sale(natureza)) {skipped.push({...registro,motivo:'Natureza diferente de Venda'});continue;}
             const status = [...row.querySelectorAll('.colunaDeStatus img, .iconeNota img')].map(x=>norm((x.title||'')+' '+(x.alt||''))).join(' ');
+            if (canceladas.has(nfKey)||evidenciaCancelamentoCA(row)) {skipped.push({...registro,motivo:'Status cancelado na grade/cache CRF'});continue;}
             if (/CANCELAD|DENEGAD|INUTILIZAD/.test(status)) {skipped.push({...registro,motivo:'Status cancelado/denegado/inutilizado'});continue;}
             if(escopo.estado!=='APTA') {excluidasComprador.push({...registro,estado:escopo.estado,motivo:({PENDENTE_COMPRADOR:'Identificação do comprador na grade não concluída ou indisponível',SEM_COMPRADOR_GRADE:'Sem comprador identificado na grade',SOMENTE_REGINALDO:'Somente Reginaldo na grade'})[escopo.estado]});continue;}
             if (!positiveId(nfKey)||!positiveId(xmlKey)||!positiveId(fornecedorKey)||!positiveId(lojaKey)||!acesso||!natureza||registro.cnpj.length!==14) {invalid.push({...registro,motivo:'Identificadores, CNPJ, chave ou natureza insuficientes na linha'});continue;}
@@ -562,7 +587,7 @@
         return items;
     }
     function compactar(produtos,itens,preview,p,nota){
-        const cat=new Map(), saida=[], erros=[];
+        const cat=new Map(), saida=[], erros=[], escoposErros=[];
         for(const [id,v] of Object.entries(produtos)){
             if(!positiveId(id)||String(v?.produtoKey)!==id)continue;
             const refs=[...new Set([v.codigoReferencia,...arr(v.codigoReferenciaSecundaria)].map(refExact).filter(s=>s&&s!=='-'))];
@@ -572,11 +597,16 @@
         for(const row of preview){if(row.q<=0)continue;const candidates=[];
             for(const [id,c] of cat){const a=itens[id]?.[p.entrega]?.[nota.lojaKey];if(!a||String(a.produtoKey)!==id||String(a.lojaKey)!==nota.lojaKey||String(a.entrega)!==p.entrega||!near(num(a.quantidade),row.q,0.001)||!near(num(a.custoBrutoPorEmbalagem),row.unit,0.011))continue;
                 if(c.referencias.some(r=>refEq(r.codigo,row.ref))||(norm(c.descricao)===norm(row.desc)&&norm(row.desc)))candidates.push({id,a});}
-            if(candidates.length!==1||seen.has(candidates[0]?.id)){erros.push('Preview sem produto inequívoco: '+row.ref+' '+row.desc);continue;}
+            if(candidates.length!==1||seen.has(candidates[0]?.id)){
+                const mensagem='Preview sem produto inequívoco: '+row.ref+' '+row.desc;
+                const ids=[...cat].filter(([id,c])=>c.referencias.some(r=>refEq(r.codigo,row.ref))||(norm(c.descricao)===norm(row.desc)&&norm(row.desc))).map(([id])=>id);
+                // Uma linha repetida que já foi creditada não é mera referência adicional.
+                erros.push(mensagem);escoposErros.push({mensagem,ids,global:!ids.length||seen.has(candidates[0]?.id)});continue;
+            }
             const {id,a}=candidates[0];seen.add(id);saida.push({produtoKey:id,pedidoKey:p.id,entrega:p.entrega,tipo:p.tipo,compradorPedido:p.comprador,q:row.q,saldo:row.saldo,recebido:row.recebido,unit:num(a.custoBrutoPorEmbalagem),desconto:row.desconto,ipi:row.ipi,embalagem:cat.get(id)?.embalagem,fator:num(cat.get(id)?.fator),produtoPrincipal:cat.get(id)?.produtoPrincipal,unidadeOrigem:cat.get(cat.get(id)?.produtoPrincipal)?.embalagem});
         }
-        for(const [id,e] of Object.entries(itens)){const a=e?.[p.entrega]?.[nota.lojaKey];if(num(a?.quantidade)>0&&!seen.has(id))erros.push('Produto positivo do cadastro não confirmado no preview: '+id);}
-        return {p,cat,itens:saida,erros};
+        for(const [id,e] of Object.entries(itens)){const a=e?.[p.entrega]?.[nota.lojaKey];if(num(a?.quantidade)>0&&!seen.has(id)){const mensagem='Produto positivo do cadastro não confirmado no preview: '+id;erros.push(mensagem);escoposErros.push({mensagem,ids:[id],global:!cat.has(id)});}}
+        return {p,cat,itens:saida,erros,escoposErros};
     }
     // Matriz declarada pelo ERP, e não inferida por nome, raiz de CNPJ ou referência isolada.
     const cnpjCA=v=>/^(?:\d{14}|\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2})$/.test(clean(v))?digits(v):null;
@@ -805,6 +835,22 @@
         const faltas=linhas.filter(i=>i.semPedido).length,insuf=linhas.filter(i=>i.dif.some(d=>d.campo==='Saldo insuficiente')).length,div=linhas.filter(i=>i.dif.length).length,inc=linhas.filter(i=>i.inc.length).length;
         return {linhas,pedidos:orders.map(o=>o.p.id),score:[faltas,insuf,div,inc]};
     }
+    // 0.1.30: manter falhas de leitura no diagnóstico, sem convertê-las em
+    // impedimento de outra linha já comprovada. Nenhum saldo ambíguo é creditado.
+    function avaliarIncertezasPreviewCA(orders,linhas,identidadeCompleta){
+        const bloqueantes=[],informativas=[];
+        for(const o of orders){
+            const escopos=Array.isArray(o.escoposErros)&&o.escoposErros.length===o.erros.length?o.escoposErros:o.erros.map(mensagem=>({mensagem,ids:[],global:true}));
+            for(const e of escopos){
+                const ids=new Set(e.ids||[]),principais=new Set([...ids].map(id=>o.cat.get(id)?.produtoPrincipal).filter(Boolean));
+                const afetados=linhas.filter(i=>ids.has(i.produtoKey)||(i.produtoPrincipal&&principais.has(i.produtoPrincipal)));
+                const pendentes=afetados.filter(i=>!i.basePreviewConfirmada||i.semPedido||i.semCadastro||i.dif?.length||i.inc?.length||i.pedidos?.length!==1||i.pedidos[0].produtoKey!==i.produtoKey||!Number.isFinite(i.saldo)||!Number.isFinite(i.q)||i.q<=0||i.saldo+1e-8<i.q);
+                const registro={pedidoKey:o.p.id,mensagem:e.mensagem,produtosPossiveis:[...ids],itensAfetados:afetados.map(i=>i.nItem),itensPendentes:pendentes.map(i=>i.nItem)};
+                (identidadeCompleta&&!e.global&&ids.size&&!pendentes.length?informativas:bloqueantes).push(registro);
+            }
+        }
+        return {bloqueantes,informativas};
+    }
     function melhorCombo(items,orders,config){
         const candidatos=orders.filter(o=>o.itens.some(p=>p.saldo>0&&items.some(i=>i.produtoKey===p.produtoKey&&i.tipo===p.tipo)));
         const date=o=>Date.parse((dataVigencia(o.p.emissao)||'')+'T00:00:00Z')||0;
@@ -877,7 +923,7 @@
             const data=await api.get('/flex//erp-app/areas/operacao/recebimento/confronto-nfe-x-pedido/'+nota.nfKey+'.action','json');const h=data.dadosNotaFiscal;
             r.identidadeConfronto=identidadeComercialCA(nota,xml,data);if(!r.identidadeConfronto.ok)throw new Error('Identidade do confronto não confirmada: '+r.identidadeConfronto.falhas.join('; '));
             r.vinculosNativosCA=data.itens.filter(e=>vinculado(e)&&positiveId(e.itemPedidoKey)&&positiveId(e.produtoKey)).map(e=>({pedidoKey:String(e.pedidoKey),itemPedidoKey:String(e.itemPedidoKey),produtoKey:String(e.produtoKey),quantidadeNF:num(e.nfe?.quantidade),quantidadeConfronto:num(e.pedido?.quantidade),unitNF:num(e.nfe?.valorBruto),unitPedido:num(e.pedido?.valorBruto)}));
-            // 0.1.29: o confronto identifica a NF e registra histórico; não decide o pedido nem seu saldo.
+            // 0.1.30: o confronto identifica a NF e registra histórico; não decide o pedido nem seu saldo.
             const linhasNativas=linhasNativasCA(data);r.totalItensXML=xml.items.length;r.totalItensNativos=linhasNativas.length;r.totalItensNaoFaturados=Array.isArray(data.itensNaoFaturados)?data.itensNaoFaturados.length:null;
             r.totalItensSemCadastro=linhasNativas.filter(i=>i.semCadastro).length;
             if(r.totalItensSemCadastro)return await analisarCadastroCA(r,nota,linhasNativas,cs,api);
@@ -902,7 +948,7 @@
             if(restantes.some(p=>!p.tipo&&p.status!=='ABERTO'))r.motivos.push('Há modalidades de pedido ainda não suportadas');
             if(possiveis.length>30)r.motivos.push('Limite de 30 pedidos candidatos atingido; busca parcial');
             for(const p of possiveis.slice(0,30)){api.check();if(p.lojas!==nota.lojaKey||!positiveId(p.entrega)||!(norm(p.distribuicao).startsWith('DSD')||norm(p.distribuicao)==='CD CROSS DOCKING')){r.motivos.push('Pedido '+p.id+' com entrega/distribuição não validada');r.consultasPedidos.push({id:p.id,estado:'DISTRIBUICAO_NAO_VALIDADA'});continue;}
-                try{const o=await cs.order(notaDoFornecedor(p.fornecedorConsultaKey),p);orders.push(o);r.consultasPedidos.push({id:p.id,estado:o.erros.length?'PARCIAL':o.itens.some(i=>i.saldo>0)?'COM_SALDO':'SEM_SALDO_POSITIVO',itensComSaldo:o.itens.filter(i=>i.saldo>0).map(i=>({produtoKey:i.produtoKey,saldo:i.saldo,q:i.q})),identidadeRaizConfirmada:o.identidadeRaizConfirmada===true,erros:o.erros});r.motivos.push(...o.erros.map(e=>'Pedido '+p.id+': '+e));for(const [id,c] of o.cat){if(!ids.includes(id))continue;const old=cat.get(id);if(old){old.eans=[...new Set([...old.eans,...c.eans])];old.eansOriginais=[...new Set([...old.eansOriginais,...c.eansOriginais])];old.referencias=[...new Map([...old.referencias,...c.referencias].map(x=>[x.fornecedorKey+'|'+x.codigo,x])).values()];}else cat.set(id,{...c});}}
+                try{const o=await cs.order(notaDoFornecedor(p.fornecedorConsultaKey),p);orders.push(o);r.consultasPedidos.push({id:p.id,estado:o.erros.length?'PARCIAL':o.itens.some(i=>i.saldo>0)?'COM_SALDO':'SEM_SALDO_POSITIVO',itensComSaldo:o.itens.filter(i=>i.saldo>0).map(i=>({produtoKey:i.produtoKey,saldo:i.saldo,q:i.q})),identidadeRaizConfirmada:o.identidadeRaizConfirmada===true,erros:o.erros});for(const [id,c] of o.cat){if(!ids.includes(id))continue;const old=cat.get(id);if(old){old.eans=[...new Set([...old.eans,...c.eans])];old.eansOriginais=[...new Set([...old.eansOriginais,...c.eansOriginais])];old.referencias=[...new Map([...old.referencias,...c.referencias].map(x=>[x.fornecedorKey+'|'+x.codigo,x])).values()];}else cat.set(id,{...c});}}
                 catch(e){api.check();r.consultasPedidos.push({id:p.id,estado:'ERRO',erro:e.message});r.motivos.push('Pedido '+p.id+': '+e.message);}}
             // O catálogo de pedido só antecipa identidade. Para itens sem evidência suficiente, consulta produto individual.
             let links=associarComercial(xml.items,data.itens,cat,fornecedoresIdentidade);
@@ -943,6 +989,8 @@
             const combo=melhorCombo(safe,orders,config);
             r.pedidos=[...new Set(combo.pedidos)];r.pedidosSugeridos=[...r.pedidos];r.politicaSelecao=combo.politica;
             r.itens=[...combo.linhas,...unresolved].sort((a,b)=>Number(a.nItem)-Number(b.nItem));
+            r.incertezasPreviewCA=avaliarIncertezasPreviewCA(orders,r.itens,unresolved.length===0&&r.itens.length===xml.items.length&&data.itens.length===xml.items.length);
+            r.motivos.push(...r.incertezasPreviewCA.bloqueantes.map(e=>'Pedido '+e.pedidoKey+': '+e.mensagem));
             r.itensVinculadosAnalisados=0;r.modoSelecaoCA='UNIFICADO_505_PREVIEW';
             r.historicoVinculosCA.escolhidosTambemVinculados=r.pedidos.filter(id=>r.pedidosVinculados.includes(id));
             r.historicoVinculosCA.escolhidosSemVinculoAnterior=r.pedidos.filter(id=>!r.pedidosVinculados.includes(id));
@@ -1119,7 +1167,7 @@
                 const items=r.itens.filter(i=>!buyer||gruposItem(i).includes(buyer)),c=contarItens(items),den=r.totalItens,meta=[];if(r.vinculoOperacionalCA?.estado==='NAO_CONFIRMADO')meta.push('⚠ Vínculo operacional não confirmado — revisar ERP');if(r.revisaoAlternativas)meta.push((alternativaCompativelCA(r)?'Alternativa compatível estimada: ':'Alternativas: ')+(r.revisaoAlternativas.pedidos.join(', ')||'nenhuma nos consultados')+' · '+r.revisaoAlternativas.suficiente+'/'+r.revisaoAlternativas.totalItens+' itens compatíveis · não reservado');if(r.conflitosVinculosNativos?.length){const vs=r.conflitosVinculosNativos,ok=vs.filter(v=>v.avaliacao?.estado==='COBERTURA_COMERCIAL_COERENTE').length;meta.push('Vínculo compartilhado com '+[...new Set(vs.flatMap(v=>v.outrasNFs.map(n=>n.numero)))].join(', ')+' · '+ok+'/'+vs.length+' com cobertura coerente (saldo livre não confirmado)');}if(r.totalItensNativos!=null&&r.totalItensNativos!==r.totalItens)meta.push(r.totalItensNativos+' linhas faturadas ERP / '+r.totalItens+' linhas analisadas');if(c.valor)meta.push(c.valor+(r.engine==='fiscal'?' com diferença fiscal':alternativaCompativelCA(r)?' com diferença na análise original':' com diferença'));if(c.sem)meta.push(c.sem+' sem pedido');if(c.parcial)meta.push(c.parcial+' sem cobertura parcial');if(c.sc)meta.push(c.sc+' produtos sem cadastro');if(r.analiseInterrompidaPorCadastro)meta.push('Pedidos não analisados');if(r.analiseInterrompidaPorVinculo)meta.push('Sem vínculo atual · outros pedidos e demais critérios não analisados');if(c.inc)meta.push(c.inc+' em revisão');const foraEst=items.filter(i=>i.entradaNativaEstimada?.criteriosForaGradeEstimada?.length).length;if(foraEst)meta.push(foraEst+' fora da grade nativa estimada');
                 const detail=el('td'),toggle=el('button',null,'note-toggle'),arrow=el('span',opened.has(key)?'▾':'▸'),count=el('span',!r.itens.length&&r.status==='INCONCLUSIVA'?'Análise não concluída':c.div+'/'+(den||'—')+' divergentes',c.div?'red':c.pend||r.status==='INCONCLUSIVA'?'amber':'green');toggle.type='button';toggle.setAttribute('aria-expanded',String(opened.has(key)));toggle.append(arrow,count);detail.append(toggle);if(meta.length)detail.append(el('div',meta.join(' · '),'summary-meta'));if(c.pend>c.div)detail.append(el('div',c.pend+' itens com pendências no total','summary-meta'));tr.append(detail);frag.append(tr);
                 const row=el('tr',null,'note-detail'),cell=el('td'),box=el('div',null,'detail-box');cell.colSpan=5;row.append(cell);cell.append(box);row.hidden=!opened.has(key);tr.classList.toggle('expanded',!row.hidden);
-                const build=()=>{box.replaceChildren();const bar=el('div',null,'detail-toolbar'),hidden=items.length-c.pend;const desc=[r.engine==='comercial'?'Pedido(s): '+(r.pedidos?.join(', ')||'nenhum'):'Confronto fiscal',c.pend+'/'+(den||'—')+' com pendências'];if(hidden)desc.push(hidden+(r.analiseInterrompidaPorCadastro||r.analiseInterrompidaPorVinculo?' não analisados':' compatíveis')+(showAll.has(key)?' exibidos':' ocultos'));bar.append(el('span',desc.join(' · '),'muted'));if(hidden){const bt=el('button',showAll.has(key)?'Somente pendências':'Mostrar todos os itens');bt.type='button';bt.onclick=()=>{if(showAll.has(key))showAll.delete(key);else showAll.add(key);build();};bar.append(bt);}box.append(bar);const shown=showAll.has(key)?items:items.filter(itemPendente);if(shown.length)box.append(itemTable(r,shown));else box.append(el('p','Nenhum item com pendência nesta visão.','muted'));for(const m of r.motivos||[])box.append(el('p','Revisão geral: '+m,'review-list'));box.append(technical(r,items,key));};
+                const build=()=>{box.replaceChildren();const bar=el('div',null,'detail-toolbar'),hidden=items.length-c.pend;const desc=[r.engine==='comercial'?'Pedido(s): '+(r.pedidos?.join(', ')||'nenhum'):'Confronto fiscal',c.pend+'/'+(den||'—')+' com pendências'];if(hidden)desc.push(hidden+(r.analiseInterrompidaPorCadastro||r.analiseInterrompidaPorVinculo?' não analisados':' compatíveis')+(showAll.has(key)?' exibidos':' ocultos'));bar.append(el('span',desc.join(' · '),'muted'));if(hidden){const bt=el('button',showAll.has(key)?'Somente pendências':'Mostrar todos os itens');bt.type='button';bt.onclick=()=>{if(showAll.has(key))showAll.delete(key);else showAll.add(key);build();};bar.append(bt);}box.append(bar);const shown=showAll.has(key)?items:items.filter(itemPendente);if(shown.length)box.append(itemTable(r,shown));else box.append(el('p','Nenhum item com pendência nesta visão.','muted'));for(const m of r.motivos||[])box.append(el('p','Revisão geral: '+m,'review-list'));if(r.incertezasPreviewCA?.informativas?.length)box.append(el('p',r.incertezasPreviewCA.informativas.length+' referência(s)/linha(s) incerta(s) sem impacto na cobertura comprovada — detalhes técnicos no JSON.','muted'));box.append(technical(r,items,key));};
                 toggle.onclick=()=>{const open=row.hidden;row.hidden=!open;tr.classList.toggle('expanded',open);toggle.setAttribute('aria-expanded',String(open));arrow.textContent=open?'▾':'▸';if(open){opened.add(key);build();}else opened.delete(key);};if(!row.hidden)build();frag.append(row);
             }if(!v.length){const tr=el('tr'),td=el('td','Nenhum resultado nesta visão.','muted');td.colSpan=5;tr.append(td);frag.append(tr);}$('rows').replaceChildren(frag);$('exportHtml').disabled=running||!v.length;updateLaunchJson();}
         // Export only full-invoice compatibility; the buyer filter never hides blockers.
@@ -1219,7 +1267,13 @@
             const u=win.URL.createObjectURL(blob),a=el('a');a.href=u;a.download='Central_Auditoria_'+safe+'_'+date+'.html';doc.body.append(a);a.click();a.remove();setTimeout(()=>win.URL.revokeObjectURL(u),2000);
         }
         function download(name,data){const u=win.URL.createObjectURL(new win.Blob([JSON.stringify(data,null,2)],{type:'text/plain;charset=utf-8'}));const a=el('a');a.href=u;a.download=name;doc.body.append(a);a.click();a.remove();setTimeout(()=>win.URL.revokeObjectURL(u),2000);}
-        function conflitos(){marcarSaldosSugeridosCA(results);}
+        function conflitos(){
+            const canceladas=canceladasCacheCA();
+            for(const r of results)if(canceladas.has(r.nfKey)&&r.status!=='FORA'){
+                r.status='FORA';r.motivos=['Status cancelado na grade/cache CRF durante a varredura'];r.itens=[];r.totalItens=0;r.pedidos=[];r.pedidosSugeridos=[];
+            }
+            marcarSaldosSugeridosCA(results.filter(r=>!canceladas.has(r.nfKey)));
+        }
         function report(){const w=win.open('about:blank','_blank');if(!w){win.alert('Permita pop-ups para o relatório.');return;}const d=w.document;d.open();d.write('<!doctype html><html lang="pt-BR"><meta charset="utf-8"><title>Auditoria por comprador</title><style>body{font:12px Arial;margin:24px;color:#172e48}h1{font-size:21px}h2{font-size:16px;border-bottom:1px solid #aaa;padding-bottom:5px}table{width:100%;border-collapse:collapse;margin-bottom:20px}td,th{padding:7px;text-align:left;border-bottom:1px solid #ddd;vertical-align:top}th{background:#eee}tr{break-inside:avoid}@media print{button{display:none}}</style><body></body></html>');d.close();const make=(tag,t)=>{const x=d.createElement(tag);x.textContent=t;return x;};const b=make('button','Imprimir / salvar PDF');b.onclick=()=>w.print();d.body.append(b,make('h1','Central de Auditoria — Pendências por comprador'),make('p',new Date().toLocaleString('pt-BR')+' · Somente leitura · resultados preliminares; não equivalem à aprovação do ERP.'));
             const group=new Map();for(const r of visible().filter(r=>r.status!=='FORA')){const issues=r.itens.filter(itemPendente).filter(i=>!$('buyer').value||gruposItem(i).includes($('buyer').value));for(const i of issues)for(const n of gruposItem(i)){if($('buyer').value&&$('buyer').value!==n)continue;if(!group.has(n))group.set(n,[]);group.get(n).push({r,i});}if(r.motivos?.length&&!$('buyer').value){const n='Revisão geral (sem item atribuído)';if(!group.has(n))group.set(n,[]);group.get(n).push({r,i:null});}}
             for(const [n,rows] of [...group].sort((a,b)=>a[0].localeCompare(b[0],'pt-BR'))){d.body.append(make('h2',n+' · '+new Set(rows.map(x=>x.r.nfKey)).size+' NF(s) · '+rows.filter(x=>x.i).length+' ocorrência(s) de item/motor'));const t=make('table',''),head=make('tr','');for(const h of ['NF / Loja','Fornecedor','Motor','Item','Pendências'])head.append(make('th',h));t.append(head);for(const {r,i} of rows){const tr=make('tr','');const issues=i?[...arr(i.dif).map(x=>diffText(x,r.engine)),...arr(i.inc),...(i.semPedido?['Sem pedido localizado']:i.semCobertura?['Sem cobertura (busca parcial)']:[]),...(i.semCadastro?['Sem cadastro'+(i.compradoresNotificados?.length&&i.compradoresNotificados[0]!=='Não identificado'?' — comunicado aos compradores confirmados da NF; item sem atribuição individual':'')]:[])]:r.motivos;for(const s of [r.numero+' / '+r.lojaKey,r.fornecedor,r.engine,i?i.nItem+' · '+(i.produtoERP||i.produto):'Geral',arr(issues).join(' | ')])tr.append(make('td',s));t.append(tr);}d.body.append(t);}if(!group.size)d.body.append(make('p','Nenhuma pendência na visão atual.'));}
@@ -1229,7 +1283,7 @@
         $('stop').onclick=()=>controller?.abort();win.addEventListener('pagehide',()=>controller?.abort());$('report').onclick=report;$('exportHtml').onclick=exportarResultadosHTML;$('copyLaunchJson').onclick=copyLaunchJson;$('exportLaunchJson').onclick=exportLaunchJson;
         $('export').onclick=()=>download('Bluesoft_Central_Auditoria_'+Date.now()+'.txt',{versao:VERSION,fiscalVersao:'1.0.9',geradoEm:new Date().toISOString(),config:runConfig,configFiscal:CONFIG,stats,interrompida:interrupted,finished,total,notasCarregadas:snapC.total,escopoGrade:{politica:'Somente comprador identificado na grade; exclui NFs exclusivamente do Reginaldo; filtro pré-varredura; NFs mistas preservadas',selecao:selecaoCA,aptasComercial:snapC.notas.length,aptasFiscal:snapF.notas.length,excluidasComercial:snapC.excluidasComprador,excluidasFiscal:snapF.excluidasComprador},resumoStatus:{comercial:resumoMotorCA(all(),'comercial'),fiscal:resumoMotorCA(all(),'fiscal')},resultados:[...all(),...staticRows()],pendentes:{comercial:active('comercial')?snapC.notas.filter(n=>!results.some(r=>r.engine==='comercial'&&r.nfKey===n.nfKey)):[],fiscal:active('fiscal')?snapF.notas.filter(n=>!results.some(r=>r.engine==='fiscal'&&r.nfKey===n.nfKey)):[]}});
         $('start').onclick=async()=>{if(running)return;try{runConfig=options();}catch(e){win.alert(e.message);return;}if(results.length&&!win.confirm('Substituir a análise atual?'))return;remapearEscopoCA();desenharSelecaoCA();if(!(active('comercial')&&snapC.notas.length||active('fiscal')&&snapF.notas.length)){update();render();win.alert('Nenhuma NF apta na grade. Confira a identificação dos compradores e remapeie.');return;}storageSet(CA_PREF,runConfig);running=true;interrupted=false;finished=0;opened.clear();showAll.clear();techOpened.clear();results=[];stats={requisicoes:0,cache:0};controller=new AbortController();const api=service(controller.signal,stats);cs=commercialService(api,controller.signal,stats,runConfig);const jobs=new Map();for(const [engine,s] of [['fiscal',snapF],['comercial',snapC]])if(active(engine))for(const n of s.notas){if(!jobs.has(n.nfKey))jobs.set(n.nfKey,[]);jobs.get(n.nfKey).push({engine,n});}const tasks=[...jobs.values()];total=tasks.reduce((s,j)=>s+j.length,0);let next=0;update();render();
-            async function worker(){while(!controller.signal.aborted&&!win.closed){const j=tasks[next++];if(!j)return;for(const {engine,n} of j){try{api.check();const r=engine==='fiscal'?await verificar(n,api):await verificarComercial(n,api,cs,runConfig);results.push({...r,engine});}catch(e){if(controller.signal.aborted)return;results.push({...n,engine,status:'INCONCLUSIVA',itens:[],motivos:[e.message],totalItens:0});}finished++;update();render();}}}
+            async function worker(){while(!controller.signal.aborted&&!win.closed){const j=tasks[next++];if(!j)return;for(const {engine,n} of j){try{api.check();if(canceladasCacheCA().has(n.nfKey)){results.push({...n,engine,status:'FORA',itens:[],motivos:['Status cancelado na grade/cache CRF durante a varredura'],totalItens:0});finished++;update();render();continue;}const r=engine==='fiscal'?await verificar(n,api):await verificarComercial(n,api,cs,runConfig);results.push({...r,engine});}catch(e){if(controller.signal.aborted)return;results.push({...n,engine,status:'INCONCLUSIVA',itens:[],motivos:[e.message],totalItens:0});}finished++;update();render();}}}
             try{await Promise.all(Array.from({length:CONFIG.paralelas},worker));}finally{interrupted=controller.signal.aborted||finished<total;running=false;cs.persist();conflitos();update();render();}};
         desenharSelecaoCA();update();render();
     }

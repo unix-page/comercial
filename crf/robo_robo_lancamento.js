@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Robô Lançador de Notas — Bluesoft
 // @namespace    https://erp.bluesoft.com.br/
-// @version      0.5.45
+// @version      0.5.46
 // @description  CRF: catálogo dinâmico, compradores ignorados persistentes e cache SEFAZ; preserva fluxo e memórias.
 // @author       Elias + ChatGPT
 // @match        https://erp.bluesoft.com.br/*
@@ -11,7 +11,7 @@
 // @require      https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js
 // @grant        none
 // ==/UserScript==
-// Robo_Lancador/Bluesoft_Robo_Lancador_v0.5.45.user.js
+// Robo_Lancador/Bluesoft_Robo_Lancador_v0.5.46.user.js
 
 (function () {
   'use strict';
@@ -56,7 +56,7 @@
     distanciaInferior: 72,
   };
 
-  const VERSAO = '0.5.45';
+  const VERSAO = '0.5.46';
   const URL_CONSULTA = '/flex/operacao/consultaErrosImportacaoNfe/index.action';
   const URL_RECEBIMENTO = '/flex/comercial/recebimentoMercadorias/prosseguirComRecebimento.action';
   const URL_DIVERGENCIA_FINANCEIRA = '/flex/erp-app/areas/operacao/recebimento/divergencia-financeira/divergencia-financeira.index.jsp';
@@ -4089,15 +4089,22 @@
       if (paginaAtual() === 'consulta' && estado.controladorId !== ABA_ID) salvarEstado({ ...estado, controladorId: ABA_ID });
       // Na janela da nota o controlador observará a mesma pausa e a opção ativa.
       // Não reinicia o watchdog nem repete a ação de recuperação.
+      if (paginaAtual() !== 'consulta') {
+        registrar('Adiamento solicitado; a consulta principal precisa estar aberta para confirmar o fechamento e avançar.', 'info');
+      }
       monitorar();
       return;
     }
     const vaiPausar = !estado.pausado;
+    const execRetomar = crfExecAtual(estado);
+    const retomarLeitura = !vaiPausar && estado.etapa === 'varredura_tecnica_encerrada' && execRetomar?.pedidoVarredura
+      ? { ...execRetomar, retomarLeituraId: execRetomar.pedidoVarredura.id } : estado.crfExec;
     cancelarCadastroPre();
     salvarEstado({
       ...estado,
       executando: true,
       pausado: vaiPausar,
+      crfExec: retomarLeitura,
       etapa: vaiPausar ? 'pausado_usuario' : etapaSeguraParaRetomar(estado),
       recuperacaoPedidos: !vaiPausar && estado.recuperacaoPedidos
         ? { ...estado.recuperacaoPedidos, aguardandoDesde: Date.now() } : estado.recuperacaoPedidos,
@@ -5708,7 +5715,7 @@
   // A ausência inicial de vínculo não prova ausência de pedidos. Uma página
   // inalterada após um clique tampouco prova que a busca foi executada.
   let crfFormOrigemBuscaOutros = null;
-  // CRF 0.5.45: toast transitório da busca nativa. Nunca usar texto solto
+  // CRF 0.5.46: toast transitório da busca nativa. Nunca usar texto solto
   // da página nem reaproveitar aviso visível antes do clique.
   const CRF_AVISOS_BUSCA_OUTROS = '.toast-message, .toast, .toast-body, #toast-container > div, .noty_body, .noty_text, .noty_bar, .ui-pnotify-text, .ui-pnotify, .gritter-item, .jGrowl-notification, .notification, .notification-message, .notificacao, [data-notify="message"], [role="alert"], [role="status"], .alert, .errorBox li, .ui-state-error';
   let crfCapturaBuscaOutros = null;
@@ -6428,6 +6435,22 @@
     }
   }
 
+  // 0.5.46: retry exclusivamente de leitura, após Retomar explícito.
+  function crfPodeRepetirLeitura(r, p, rel, sessao, checkboxMarcado, statusOriginal, statusAtual, descricaoLimpa) {
+    return !!r && !!p && !!rel && !!sessao && r.retomarLeituraId === p.id && !r.repeticoesLeitura &&
+      !r.autorizacao && Array.isArray(r.bloqueios) && r.bloqueios.length === 0 &&
+      rel.estado === 'erro' && !rel.completa && rel.analisados < rel.totalDivergencias &&
+      rel.impeditivos === 0 && rel.aprovacoesConfirmadas === 0 && rel.aprovados.length === 0 &&
+      /^Auditoria do item não confirmada: A leitura da grade Divergências ainda está sendo calculada para o item atual\.?$/i.test(rel.motivo || '') &&
+      sessao.v === 1 && sessao.id === rel.execucao && sessao.nfKey === r.nfKey &&
+      sessao.cid === p.cid && sessao.pedidoRobo === p.id && sessao.execucaoRobo === r.id &&
+      sessao.fase === 'erro' && sessao.motivo === rel.motivo && sessao.pendente === null &&
+      Array.isArray(sessao.keys) && sessao.keys.length === rel.totalDivergencias &&
+      sessao.itens && Object.keys(sessao.itens).length === rel.analisados &&
+      sessao.aprovados && Object.keys(sessao.aprovados).length === 0 &&
+      checkboxMarcado === false && statusOriginal === statusAtual && descricaoLimpa === true;
+  }
+
   function tratarDivergenciaItens() {
     const erro = mensagemErroVisivel();
     if (erro) {
@@ -6485,6 +6508,22 @@
       return;
     }
     if(!['bloqueada','erro','interrompida','somente_analise'].includes(rel.estado)){pausarAutomacao('CRF: estado de varredura desconhecido.');return;}
+    if (r.retomarLeituraId === p.id) {
+      let sessao; try { sessao = JSON.parse(sessionStorage.getItem('crf:divergencias:varredura:v1') || 'null'); } catch {}
+      const descricao = form.querySelector('[name="descricaoDivergencia"]');
+      const podeRepetir = crfPodeRepetirLeitura(r, p, rel, sessao, checkbox.checked, statusAtual.value, status.value, !descricao || descricao.value === descricao.defaultValue);
+      if (podeRepetir) {
+        crfAtualizar(x => ({ ...x, pedidoVarredura: null, retomarLeituraId: null, repeticoesLeitura: 1 }));
+        estabilidadePorChave.delete('crf_iniciar_varredura');
+        registrar('CRF: nova varredura de leitura após Retomar; tentativa única, sem aprovações anteriores confirmadas nesta execução.', 'info');
+        return;
+      }
+      crfAtualizar(x => ({ ...x, retomarLeituraId: null }));
+      if (!r.bloqueios.length && !rel.impeditivos) {
+        pausarAutomacao('CRF: varredura encerrada; nova leitura não autorizada (limite de uma tentativa ou segurança da execução). Confira a tela ou use Pular f. téc. com AutoAbortar. Motivo original: ' + rel.motivo, 'varredura_tecnica_encerrada');
+        return;
+      }
+    }
     crfConsumirVarredura(rel);
     const atual=crfExecAtual();
     const tecnico=!rel.completa||rel.inconclusivos>0||['erro','interrompida'].includes(rel.estado);
@@ -7061,7 +7100,7 @@
 
     const registros = registrosDoRelatorio();
     const contador = painel.querySelector('[data-rln="divergencias-total"]');
-    if (contador) contador.textContent = String(registros.length);
+    if (contador && contador.textContent !== String(registros.length)) contador.textContent = String(registros.length);
     const seletor = painel.querySelector('[data-rln="relatorio-comprador"]');
     if (!seletor) return;
     const nomesRelatorio = nomesDoRelatorio();
@@ -7185,10 +7224,8 @@
     const botaoIniciar =
       painel.querySelector('[data-rln="iniciar"]');
 
-    botaoIniciar.textContent =
-      estado.modoExecucao === 'consulta'
-        ? 'Iniciar consultas'
-        : 'Iniciar fila';
+    const textoIniciar = estado.modoExecucao === 'consulta' ? 'Iniciar consultas' : 'Iniciar fila';
+    if (botaoIniciar.textContent !== textoIniciar) botaoIniciar.textContent = textoIniciar;
 
     botaoIniciar.disabled =
       paginaAtual() !== 'consulta'
@@ -7246,7 +7283,7 @@
         + `<small>${escaparHtml(nota.status.replaceAll('_', ' '))}</small>`
         + '</div>';
     }).join('') || '<div class="rln-vazio">Nenhuma nota mapeada.</div>';
-    if (lista.innerHTML !== htmlLista) lista.innerHTML = htmlLista;
+    if (lista.dataset.rlnAssinatura !== htmlLista) { lista.innerHTML = htmlLista; lista.dataset.rlnAssinatura = htmlLista; }
 
     atualizarFiltrosERelatorio();
 
@@ -7254,7 +7291,7 @@
     const htmlHistorico = estado.historico.slice(-6).reverse().map((item) => (
       `<div class="${escaparHtml(item.tipo)}"><time>${escaparHtml(item.hora)}</time><span>${escaparHtml(item.mensagem)}</span></div>`
     )).join('') || '<small>Sem atividade.</small>';
-    if (historico.innerHTML !== htmlHistorico) historico.innerHTML = htmlHistorico;
+    if (historico.dataset.rlnAssinatura !== htmlHistorico) { historico.innerHTML = htmlHistorico; historico.dataset.rlnAssinatura = htmlHistorico; }
   }
 
   // Diagnóstico local: mascara chaves de acesso e CPFs/CNPJs em formato numérico.
@@ -7265,7 +7302,10 @@
     const linhas = [
       `Robô ${VERSAO} | ${new Date().toISOString()}`,
       `Modo=${estado.modoFila}/${estado.modoExecucao} | etapa=${estado.etapa}`,
-      `indice=${estado.indiceAtual + 1}/${estado.fila.length} | pausado=${estado.pausado}`,
+      `indice=${estado.indiceAtual + 1}/${estado.fila.length} | pausado=${estado.pausado} | executando=${estado.executando}`,
+      `AutoAbortar=${lerAjustes().autoAbortar} | Pular f. téc. (salvo)=${lerAjustes().pularFalhasPesquisaPedidos} | Pular efetivo=${podeAdiarFalhaTecnicaPedidos()}`,
+      `Pagina=${paginaAtual()} | Controlador atual=${estado.controladorId === ABA_ID} | Popup rastreado=${!!janelaNota} | Etapa adiável=${etapaTecnicaAdiavel(estado.etapa)}`,
+      `Mensagem atual: ${estado.mensagem || ''}`,
       'RESULTADOS DA FILA:',
     ];
     estado.fila.forEach((nota, indice) => {
@@ -7719,6 +7759,7 @@
         ? 'AutoAbortar ativado: erros automáticos podem seguir para a próxima nota; preferência salva.'
         : 'AutoAbortar desativado: erros e falhas técnicas de pedidos pausam a nota e preservam a janela; preferência salva.', 'info');
       atualizarPainel();
+      monitorar();
     });
     atualizarPainel();
     atualizarMarcacoesDaGrade();

@@ -1,673 +1,174 @@
 // ==UserScript==
 // @name         Bluesoft • Verificador SEFAZ Independente
 // @namespace    clncentral/bluesoft-sefaz-independente
-// @version      1.4.0
-// @description  Verificação SEFAZ no menu e acesso direto, leitura dos logs da grade, cache local e fila exclusiva; zero Firebase.
+// @version      1.5.1
+// @description  Canceladas pela grade 623 e mensagens nativas de recebimento; sempre ativo; zero consultas adicionais.
 // @match        https://erp.bluesoft.com.br/flex/*
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        none
 // ==/UserScript==
 
 (() => {
   'use strict';
-  // v1.4: localiza a tela real inclusive em frames do menu e HTML carregado via AJAX.
-  // Não acessa frames de outra origem. A proteção por documento evita duplicação.
-  const host = window;
-  const CHAVE_INSTANCIA = '__CLN_SEFAZ_INDEPENDENTE_V14__';
-  function tela(document) {
-    const form = [...document.querySelectorAll('form#formIndex')].find(f =>
-      f.querySelector('[name="filtroDeStatusDaNotaFiscal"]') &&
-      f.querySelector('[name="tipoStatusArquivoKey"]') &&
-      f.querySelector('[name="tipoArquivoNfeKey"]') &&
-      f.querySelector('#reportUrlConsultaProcessamentoNfe'));
-    const resultado = document.querySelector('#resultado');
-    return form && resultado ? {form, resultado} : null;
+  const CACHE = 'cln:sefaz-independente:resultados:v1';
+  const TTL_C = 365 * 24 * 3600e3, TTL_I = 12 * 3600e3;
+  const INSTANCE = '__CLN_CANCELADAS_GRADE_V151__';
+  const BOTAO = 'cln-sefaz-isolado-toggle', ESTILO = 'cln-sefaz-isolado-estilo';
+  const MARCA = 'cln-sefaz-isolado-cancelada';
+  const INPUT = 'input[type="hidden"][name^="notaFiscalKey"], input[type="hidden"][id^="notaFiscalKey"]';
+  const normal = s => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/\s+/g,' ').trim();
+  const idValido = s => /^\d+$/.test(String(s)) && Number(s)>0;
+  function tela(doc) {
+    const form = [...doc.querySelectorAll('form#formIndex')].find(f => f.querySelector('[name="filtroDeStatusDaNotaFiscal"]') && f.querySelector('[name="tipoStatusArquivoKey"]') && f.querySelector('[name="tipoArquivoNfeKey"]') && f.querySelector('#reportUrlConsultaProcessamentoNfe'));
+    const resultado = doc.querySelector('#resultado');
+    return form && resultado ? {form,resultado} : null;
   }
-  function detectar(win, vistos = new Set()) {
-    try {
-      if (vistos.has(win)) return;
-      vistos.add(win);
-      const doc = win.document;
-      if (doc.body && doc.head && tela(doc) && !doc[CHAVE_INSTANCIA]) {
-        doc[CHAVE_INSTANCIA] = true;
-        try { iniciar(win, doc); }
-        catch (erro) { console.warn('[SEFAZ independente] Falha na inicialização:', erro); }
-      }
-      for (const frame of doc.querySelectorAll('iframe, frame')) {
-        if (frame.contentWindow) detectar(frame.contentWindow, vistos);
-      }
-    } catch (_) { /* frame indisponível ou de outra origem */ }
-  }
-  if (host.document.__CLN_SEFAZ_DETECTOR_V14__) return;
-  host.document.__CLN_SEFAZ_DETECTOR_V14__ = true;
-  detectar(host);
-  host.setInterval(() => detectar(host), 1200);
-
-  function iniciar(window, document) {
-  // APIs do documento real, não da janela do menu que o encontrou.
-  const {localStorage, performance, Element, Event, MutationObserver, AbortController, URL} = window;
-  const fetch = window.fetch.bind(window);
-  const setTimeout = window.setTimeout.bind(window);
-  const clearTimeout = window.clearTimeout.bind(window);
-  const setInterval = window.setInterval.bind(window);
-  const getComputedStyle = window.getComputedStyle.bind(window);
-  // Proteção também contra execução simultânea com a versão antiga.
-  if (window.__CLN_SEFAZ_INDEPENDENTE_V1__) return;
-  window.__CLN_SEFAZ_INDEPENDENTE_V1__ = true;
-  let telaAnterior = null;
-  function telaAtiva() {
-    const atual = tela(document);
-    if (!atual || !visivelNoResultado(atual.form) || !visivelNoResultado(atual.resultado)) return null;
-    try {
-      for (let w = window; w !== w.parent; w = w.parent) {
-        const frame = w.frameElement;
-        if (!frame || !frame.getClientRects().length) return null;
-        for (let el = frame; el; el = el.parentElement) {
-          const css = el.ownerDocument.defaultView.getComputedStyle(el);
-          if (css.display === 'none' || css.visibility === 'hidden') return null;
-        }
-      }
-    } catch (_) { return null; }
-    return atual;
-  }
-
-  const PREF_KEY = 'cln:sefaz-independente:auto:v1';
-  const PERFIL_KEY = 'cln:sefaz-independente:modo-rapido:v1';
-  const CACHE_KEY = 'cln:sefaz-independente:resultados:v1';
-  const CANCELADO = 'C', INCONCLUSIVO = 'I';
-  const TTL_CANCELADO = 365 * 24 * 3600e3;
-  const TTL_INCONCLUSIVO = 12 * 3600e3;
-  const CACHE_MAX = 12000;
-  const TIMEOUT_MS = 23000; // respostas reais em ~13 s; margem para notas mais lentas
-  const ESPERA_ENTRE_CONSULTAS = 220; // evita disparar requisições num único instante
-  const MAX_SIMULTANEAS = 3; // modo moderado limita a 2
-  const ESTILO_ID = 'cln-sefaz-isolado-estilo';
-  const BOTAO_ID = 'cln-sefaz-isolado-toggle';
-
-  const estado = {
-    ligado: localStorage.getItem(PREF_KEY) === '1',
-    rapido: localStorage.getItem(PERFIL_KEY) !== '0',
-    cache: new Map(),
-    descobertas: new Map(),
-    falhasTemporarias: new Map(),
-    emConsulta: new Map(),
-    geracao: 0,
-    ativaNf: '',
-    totalRodape: null,
-    ultimaLeituraTotalEm: 0,
-    ultimoTotalLido: null,
-    consultaEm: 0,
-    filtrosEmTransicaoAte: 0,
-    buscaAguardada: null,
-    ultimoHumano: Date.now(),
-    ultimoScrollAutomatico: 0,
-    cursor: { elemento: null, posicao: 0 },
-    rolando: false,
-    sessao: 0,
-    erros: 0,
-    ciclo: 0,
-    primeiraBusca: true,
-    linhasDoCiclo: new Map(),
-    ultimoInicio: 0,
-    duracoes: [],
-    temposServidor: [],
-    temposCorpo: [],
-    totalIniciadas: 0,
-    totalConcluidas: 0,
-    tentativas: new Set(),
-    concluidas: new Set(),
-    falhadas: new Set(),
-    recuoAte: 0,
-    respostasLimitadas: 0
-  };
-
-  function normal(texto) {
-    return String(texto || '').normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
-  }
-
-  function carregarCache() {
-    try {
-      const salvo = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null');
-      if (salvo?.v !== 1 || !Array.isArray(salvo.r)) return;
-      const agora = Date.now();
-      for (const item of salvo.r) {
-        if (!Array.isArray(item) || item.length !== 3) continue;
-        const [nf, valor, quando] = item;
-        if (!/^\d+$/.test(nf) || ![CANCELADO, INCONCLUSIVO].includes(valor)) continue;
-        const ttl = valor === CANCELADO ? TTL_CANCELADO : TTL_INCONCLUSIVO;
-        if (agora - Number(quando) < ttl && Number(quando) <= agora) {
-          estado.cache.set(nf, [valor, Number(quando)]);
-        }
-      }
-    } catch (erro) { console.warn('[SEFAZ independente] Cache antigo inválido:', erro); }
-  }
-
-  let salvarTimer = null;
-  function persistirCache(imediato = false) {
-    if (salvarTimer) clearTimeout(salvarTimer);
-    salvarTimer = setTimeout(() => {
-      salvarTimer = null;
-      try {
-        const agora = Date.now();
-        let entradas = [...estado.cache].filter(([_, [v,t]]) =>
-          agora - t < (v === CANCELADO ? TTL_CANCELADO : TTL_INCONCLUSIVO));
-        if (entradas.length > CACHE_MAX) {
-          entradas.sort((a,b) => b[1][1] - a[1][1]);
-          entradas = entradas.slice(0, CACHE_MAX);
-          estado.cache = new Map(entradas);
-        }
-        // Formato enxuto: cada NF guarda apenas [nfKey, C/I, horário].
-        localStorage.setItem(CACHE_KEY, JSON.stringify({v:1,r:entradas.map(([nf,[v,t]])=>[nf,v,t])}));
-      } catch (erro) {
-        console.warn('[SEFAZ independente] Sem espaço para cache local:', erro);
-      }
-    }, imediato ? 0 : 850);
-  }
-
-  function cacheValido(nf) {
-    const item = estado.cache.get(nf);
-    if (!item) return '';
-    const [valor, horario] = item;
-    const ttl = valor === CANCELADO ? TTL_CANCELADO : TTL_INCONCLUSIVO;
-    return (Date.now() - horario < ttl) ? valor : '';
-  }
-
-  function salvarEstado(nf, resultado) {
-    if (!/^\d+$/.test(nf)) return;
-    // Confirmação positiva nunca é substituída por resposta inconclusiva.
-    if (resultado !== CANCELADO && cacheValido(nf) === CANCELADO) return;
-    estado.cache.set(nf, [resultado, Date.now()]);
-    persistirCache(resultado === CANCELADO);
-    const tr = estado.linhasDoCiclo.get(nf);
-    if (tr?.isConnected) tr.classList.toggle('cln-sefaz-isolado-cancelada', resultado === CANCELADO);
-  }
-
-  function visivelNoResultado(elemento) {
-    if (!elemento?.isConnected || !elemento.getClientRects().length) return false;
-    for (let el = elemento; el && el !== document.body; el = el.parentElement) {
-      const css = getComputedStyle(el);
-      if (css.display === 'none' || css.visibility === 'hidden') return false;
-    }
-    return true;
-  }
-
-  function limiteSimultaneo() {
-    return estado.rapido ? MAX_SIMULTANEAS : 2;
-  }
-
-  function linhasAtuais() {
+  function lerCache(storage, agora=Date.now()) {
     const mapa = new Map();
-    // Usa somente o DOM do resultado ATUAL, não uma lista acumulada de pesquisas passadas.
-    const resultado = tela(document)?.resultado;
-    if (!resultado) return mapa;
-    for (const campo of resultado.querySelectorAll(
-      'tr input[type="hidden"][name^="notaFiscalKey"], tr input[type="hidden"][id^="notaFiscalKey"]')) {
-      const tr = campo.closest('tr');
-      const nf = String(campo.value || '').trim();
-      if (!tr || !/^\d+$/.test(nf) || !visivelNoResultado(tr)) continue;
-      if (!tr.querySelector('td.linkNotaFiscal, .coluna-remetente, .coluna-cpf-cnpj')) continue;
-      mapa.set(nf, tr);
-    }
+    try {
+      const c=JSON.parse(storage.getItem(CACHE)||'null');
+      if(c?.v!==1 || !Array.isArray(c.r)) return mapa;
+      for(const r of c.r) {
+        if(!Array.isArray(r)||r.length!==3) continue;
+        const [id,v,t]=r;
+        if(!idValido(id)||!['C','I'].includes(v)||!Number.isFinite(t)||t>agora||agora-t >= (v==='C'?TTL_C:TTL_I)) continue;
+        const k=String(id), old=mapa.get(k);
+        if(!old || (old[0]!=='C'&&v==='C') || (old[0]===v&&t>old[1])) mapa.set(k,[v,t]);
+      }
+    } catch(e) { console.warn('[Canceladas grade] Cache indisponível:',e); }
     return mapa;
   }
-
-  // Fonte de verdade do tamanho da pesquisa: rodapé da Bluesoft.
-  // A tabela pode preservar dezenas de linhas antigas no HTML após um novo Buscar.
-  function totalDeArquivos() {
-    if (Date.now() - estado.ultimaLeituraTotalEm < 900) return estado.ultimoTotalLido;
-    estado.ultimaLeituraTotalEm = Date.now();
-    // innerText descarta rodapés antigos ocultos; não misturar resultados anteriores.
-    const texto = tela(document)?.resultado.innerText || '';
-    const achados = [...texto.matchAll(/([\d.,]+)\s*Arquivo\(s\)\s*Encontrado\(s\)/gi)];
-    if (!achados.length) return estado.ultimoTotalLido = null;
-    const bruto = achados[achados.length-1][1].replace(/\D/g,'');
-    return estado.ultimoTotalLido = bruto ? Number(bruto) : null;
+  function persistirNovas(storage, ids, agora=Date.now()) {
+    // Relê antes de gravar: preserva as confirmações de outras telas/abas e o formato CRF.
+    const mapa=lerCache(storage,agora); let novas=0;
+    for(const id of ids) if(idValido(id)&&mapa.get(String(id))?.[0]!=='C') {mapa.set(String(id),['C',agora]);novas++;}
+    if(novas) storage.setItem(CACHE,JSON.stringify({v:1,r:[...mapa].map(([id,[v,t]])=>[id,v,t])}));
+    return {mapa,novas};
   }
-
-  // Descarta SOMENTE a fila de tela, sem apagar os resultados históricos do navegador.
-  function descartarFilaDaPesquisa() {
-    estado.geracao++;
-    for (const controller of estado.emConsulta.values()) controller.abort();
-    estado.emConsulta.clear();
-    estado.descobertas.clear();
-    estado.falhasTemporarias.clear();
-    estado.cursor = {elemento:null,posicao:0};
-    estado.ultimoScrollAutomatico = Date.now();
-    estado.consultaEm = 0;
-    estado.sessao = 0;
-    estado.erros = 0;
-    estado.linhasDoCiclo.clear();
-    estado.ultimoInicio = 0;
-    estado.duracoes = [];
-    estado.temposServidor = [];
-    estado.temposCorpo = [];
-    estado.totalIniciadas = 0;
-    estado.totalConcluidas = 0;
-    estado.tentativas.clear();
-    estado.concluidas.clear();
-    estado.falhadas.clear();
-    estado.recuoAte = 0;
-    estado.respostasLimitadas = 0;
-    if (bombaTimer) { clearTimeout(bombaTimer); bombaTimer = null; }
+  function iconeCancelado(el) {
+    const label=[el.getAttribute('title'),el.getAttribute('alt')].map(normal);
+    const fontes=[el.getAttribute('src'),el.getAttribute('normalicon')];
+    return fontes.some(src=>/(?:^|\/)status_nota_fiscal_cancelada\.png(?:[?#]|$)/i.test(String(src||''))) || label.some(t=>/^(?:nota fiscal cancelada|nf-e cancelada|cancelada pelo emitente na sefaz|nota fiscal cancelada pelo emitente na sefaz|nota fiscal fechada\s*[-–]\s*cancelada na sefaz|cancelada na sefaz)(?:[.!])?$/.test(t));
   }
-
-  function observarTotalDaPesquisa() {
-    const total = totalDeArquivos();
-    if (total === null) return;
-    if (estado.totalRodape !== null && total !== estado.totalRodape) {
-      descartarFilaDaPesquisa();
-      estado.buscaAguardada = null;
+  function logCancelado(tr) {
+    const id=String(tr.id||''); if(!idValido(id)) return false;
+    const log=tr.nextElementSibling;
+    if(!log||log.id!==`log_${id}`||!log.classList.contains('logs')) return false;
+    // Exige mensagem positiva explícita na própria nota, não busca palavras soltas.
+    const mensagens=[...log.querySelectorAll('li')].map(li=>normal(`${li.getAttribute('title')||''} ${li.textContent||''}`));
+    return (mensagens.some(t=>/cancelamento\s+de\s+nf[\s.\-]*e\s+homologado/.test(t))&&mensagens.some(t=>/nao\s+pode\s+ser\s+recebida[\s\S]{0,280}cancelada\s+na\s+sefaz/.test(t))) || [...log.querySelectorAll('img[title],img[alt],img[src]')].some(iconeCancelado);
+  }
+  function evidencia(tr) {
+    return [...tr.querySelectorAll('td.colunaDeStatus img, .iconeNota img')].some(iconeCancelado)||logCancelado(tr);
+  }
+  function linhas(resultado) {
+    const out=new Map();
+    for(const campo of resultado.querySelectorAll(INPUT)) {
+      const tr=campo.closest('tr'), nf=String(campo.value||'').trim();
+      if(!tr||!idValido(nf)||!tr.querySelector('td.linkNotaFiscal, .coluna-remetente, .coluna-cpf-cnpj')) continue;
+      // Não ler linhas antigas ocultas por uma tabela/resultado anterior. Logs podem estar recolhidos.
+      let oculto=false;
+      for(let el=tr;el;el=el.parentElement){const css=el.ownerDocument.defaultView.getComputedStyle(el);if(el.hidden||css.display==='none'||css.visibility==='hidden'){oculto=true;break;}if(el===resultado)break;}
+      if(oculto) continue;
+      if(!out.has(nf))out.set(nf,[]);out.get(nf).push(tr);
     }
-    estado.totalRodape = total;
+    return out;
   }
-
-  function sinalCancelamentoNaLinha(tr) {
-    if (!tr) return false;
-    return Array.from(tr.querySelectorAll('td.colunaDeStatus img[title], td.colunaDeStatus img[alt]'))
-      .some(img => normal(`${img.getAttribute('title') || ''} ${img.getAttribute('alt') || ''}`)
-        .includes('cancelada pelo emitente na sefaz'));
+  function instalarEstilo(doc) {
+    if(!doc.head||doc.getElementById(ESTILO))return;
+    const css=doc.createElement('style');css.id=ESTILO;
+    css.textContent=`#${BOTAO}{margin-left:4px;padding:1px 4px;height:17px;border:1px solid #86efac;border-radius:4px;background:#dcfce7;color:#166534;font:700 9px/13px Arial,sans-serif;cursor:pointer;vertical-align:middle}tr.${MARCA} td.colunaDeStatus::after{content:'✕';display:inline-block;margin-left:3px;padding:0 3px;border-radius:4px;border:1px solid #fecaca;background:#fee2e2;color:#991b1b;font:800 11px/16px Arial,sans-serif;vertical-align:middle}`;
+    doc.head.appendChild(css);
   }
-
-  // O log é vinculado ao ID do arquivo na grade, não ao nfKey interno.
-  // Não examinar mensagens de outras notas ou o HTML inteiro da listagem.
-  function sinalCancelamentoNoLog(tr) {
-    const id = String(tr?.id || '');
-    if (!/^\d+$/.test(id)) return false;
-    const log = tr.nextElementSibling;
-    if (!log || log.id !== `log_${id}` || !log.classList.contains('logs')) return false;
-    return [...log.querySelectorAll('li')].some(li =>
-      evidenciasNoHtml(`${li.getAttribute('title') || ''} ${li.textContent || ''}`).confirmada);
+  function painel(doc,resultado,agendar,total,confirmadas,novas,erro) {
+    const th=resultado.querySelector('.scrollGrid.headerTable th[title="Status de processamento do XML"], thead th[title="Status de processamento do XML"], .scrollGrid.headerTable th[title*="Status"]');
+    if(!th)return;
+    let btn=doc.getElementById(BOTAO);
+    if(!btn){btn=doc.createElement('button');btn.id=BOTAO;btn.type='button';btn.textContent='C';btn.className='ligado';btn.setAttribute('aria-pressed','true');btn.addEventListener('click',e=>{e.preventDefault();e.stopPropagation();agendar(0);});}
+    if(btn.parentElement!==th)th.appendChild(btn);
+    const title=`Canceladas: SEMPRE ATIVO • ${total} NF(s) na grade • ${confirmadas} cancelada(s) conhecidas • ${novas} nova(s) neste ciclo.\nSomente HTML da grade e da abertura natural de NF; zero requisições adicionais. Clique para reler a grade localmente.${erro?'\nFalha ao gravar cache: '+erro:''}`;
+    if(btn.title!==title)btn.title=title;
   }
-
-  function estilos() {
-    if (document.getElementById(ESTILO_ID)) return;
-    const css = document.createElement('style');
-    css.id = ESTILO_ID;
-    css.textContent = `
-      #${BOTAO_ID} { margin-left:4px; padding:1px 4px; height:17px;
-        border:1px solid #b9c3ca; border-radius:4px; background:#fff; color:#475569;
-        font:700 9px/13px Arial,sans-serif; cursor:pointer; vertical-align:middle; }
-      #${BOTAO_ID}.ligado { color:#166534; background:#dcfce7; border-color:#86efac; }
-      tr.cln-sefaz-isolado-cancelada td.colunaDeStatus::after { content:'✕'; display:inline-block;
-        margin-left:3px; padding:0 3px; border-radius:4px; border:1px solid #fecaca;
-        background:#fee2e2; color:#991b1b; font:800 11px/16px Arial,sans-serif;
-        vertical-align:middle; }
-    `;
-    document.head.appendChild(css);
-  }
-
-  function garantirCabecalho() {
-    const seletores = [
-      '.scrollGrid.headerTable th[title="Status de processamento do XML"]',
-      '.scrollGrid.headerTable th[title*="Status"]',
-      'thead th[title="Status de processamento do XML"]'
-    ];
-    let candidato = null;
-    for (const seletor of seletores) {
-      candidato = [...(tela(document)?.resultado.querySelectorAll(seletor) || [])].find(visivelNoResultado);
-      if (candidato) break;
-    }
-    if (!candidato) return null;
-    let btn = document.getElementById(BOTAO_ID);
-    if (!btn) {
-      btn = document.createElement('button');
-      btn.id = BOTAO_ID;
-      btn.type = 'button';
-      btn.textContent = 'C?';
-      btn.addEventListener('click', evento => {
-        evento.preventDefault(); evento.stopPropagation();
-        if (evento.ctrlKey || evento.metaKey) {
-          // Atalho para reduzir carga quando os compradores precisarem de prioridade.
-          estado.rapido = !estado.rapido;
-          localStorage.setItem(PERFIL_KEY, estado.rapido ? '1' : '0');
-          atualizarCabecalho();
-          if (estado.ligado) agendarBomba(40);
-          return;
-        }
-        if (evento.shiftKey) {
-          // Uma ação explícita de rechecagem SEM criar outro botão na grade.
-          const linhas = linhasAtuais();
-          for (const nf of linhas.keys()) {
-            if (cacheValido(nf) === INCONCLUSIVO) estado.cache.delete(nf);
-          }
-          persistirCache();
-          atualizarCabecalho();
-          if (estado.ligado) agendarVarredura(40);
-          return;
-        }
-        estado.ligado = !estado.ligado;
-        localStorage.setItem(PREF_KEY, estado.ligado ? '1' : '0');
-        if (!estado.ligado) {
-          estado.geracao++;
-          for (const ctrl of estado.emConsulta.values()) ctrl.abort();
-          estado.emConsulta.clear();
-        }
-        if (estado.ligado) estado.consultaEm = 0;
-        atualizarCabecalho();
-        if (estado.ligado) { agendarVarredura(40); agendarBomba(80); }
-      });
-    }
-    if (btn.parentElement !== candidato) candidato.appendChild(btn);
-    return btn;
-  }
-
-  function mediaSegundos(valores) {
-    if (!valores.length) return '—';
-    return (valores.reduce((a,b)=>a+b,0)/valores.length/1000).toFixed(1)+' s';
-  }
-
-  function atualizarCabecalho() {
-    const btn = garantirCabecalho();
-    if (!btn) return;
-    btn.classList.toggle('ligado', estado.ligado);
-    btn.setAttribute('aria-pressed', String(estado.ligado));
-    let confirmadas = 0, inconclusivas = 0, pendentes = 0, atuaisProcessadas = 0;
-    for (const nf of estado.descobertas.keys()) {
-      const v = cacheValido(nf);
-      if (v === CANCELADO) confirmadas++;
-      else if (v === INCONCLUSIVO) inconclusivas++;
-      else pendentes++;
-      if (estado.concluidas.has(nf)) atuaisProcessadas++;
-    }
-    const total = estado.descobertas.size;
-    const ativo = [...estado.emConsulta.keys()].filter(nf => estado.descobertas.has(nf)).length;
-    const concluiu = total > 0 && pendentes === 0 && ativo === 0;
-    const situacao = !estado.ligado ? 'Pausado' : ativo ? `Consultando (${ativo})` :
-      concluiu ? 'Concluído' : Date.now()<estado.recuoAte ? 'Aguardando limite da Bluesoft' :
-      pendentes ? 'Na fila' : 'Aguardando novas notas';
-    const falhasAtuais = [...estado.falhadas].filter(nf=>estado.descobertas.has(nf)).length;
-    const referencia = estado.totalRodape === null ? '' : ` de ${estado.totalRodape} resultado(s) do ERP`;
-    btn.title = `${estado.ligado ? 'LIGADO' : 'DESLIGADO'} • SEFAZ independente • ${estado.rapido ? 'RÁPIDO: 3' : 'MODERADO: 2'} consultas simultâneas.\n` +
-      `${total} NF(s) descobertas${referencia} • ${confirmadas} cancelada(s) • ${inconclusivas} inconclusiva(s) • ${pendentes} pendente(s).\n` +
-      `${situacao} • ${atuaisProcessadas}/${total} verificadas nesta abertura ou busca (cache reaproveitado).\n` +
-      `Requisições iniciadas: ${estado.totalIniciadas}; concluídas: ${estado.totalConcluidas}; falhas: ${falhasAtuais}.\n` +
-      `Tempo médio (últimas ${estado.duracoes.length}): total ${mediaSegundos(estado.duracoes)}, servidor ${mediaSegundos(estado.temposServidor)}, download ${mediaSegundos(estado.temposCorpo)}.\n` +
-      `Clique: ligar/desligar. Ctrl+clique: alternar rápido/moderado. Shift+clique: reconsultar inconclusivas.\n` +
-      `Sem Firebase. Inconclusivo NÃO significa não cancelada.`;
-    btn.dataset.estado = situacao;
-    btn.dataset.progresso = `${total-pendentes}/${total}`;
-  }
-
-  function pintarLinhas(linhas = linhasAtuais()) {
-    for (const [nf,tr] of linhas) {
-      tr.classList.toggle('cln-sefaz-isolado-cancelada', cacheValido(nf) === CANCELADO);
-    }
-  }
-
-  function guardarDescobertas(linhas) {
-    estado.linhasDoCiclo = linhas;
-    for (const [nf, tr] of linhas) {
-      // A lista pode estar virtualizada; o total do ERP limita as notas distintas.
-      if (!estado.descobertas.has(nf) && estado.descobertas.size < 5000 &&
-          (estado.totalRodape === null || estado.descobertas.size < estado.totalRodape)) {
-        estado.descobertas.set(nf, true);
-      }
-      if (cacheValido(nf) !== CANCELADO && (sinalCancelamentoNaLinha(tr) || sinalCancelamentoNoLog(tr)))
-        salvarEstado(nf, CANCELADO);
-    }
-    pintarLinhas(linhas);
-  }
-
-  function evidenciasNoHtml(html) {
-    const texto = normal(String(html || ''));
-    // HTML da Bluesoft pode conter a mensagem em <script> e não em texto visível.
-    const homologado = /cancelamento\s+de\s+nf[\s.\-]*e\s+homologado/.test(texto);
-    const impedida = /nao\s+pode\s+ser\s+recebida[\s\S]{0,280}cancelada\s+na\s+sefaz/.test(texto);
-    const icone = /(?:title|alt)\s*=\s*["'][^"']*cancelada\s+pelo\s+emitente\s+na\s+sefaz/i.test(texto);
-    return {confirmada: (homologado && impedida) || icone, homologado, impedida, icone};
-  }
-
-  function registrarTempo(vetor, tempo) {
-    vetor.push(tempo);
-    if (vetor.length > 15) vetor.shift();
-  }
-
-  async function consultarDetalhe(nf) {
-    if (!telaAtiva() || !estado.ligado || estado.emConsulta.has(nf) || estado.emConsulta.size >= limiteSimultaneo()) return;
-    const geracao = estado.geracao;
-    const controller = new AbortController();
-    const iniciouEm = performance.now();
-    estado.emConsulta.set(nf, controller);
-    estado.ultimoInicio = Date.now();
-    estado.totalIniciadas++;
-    estado.tentativas.add(nf);
-    const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
-    atualizarCabecalho();
+  // Somente a abertura natural do recebimento, identificada pela NF da própria URL.
+  // Nunca abre outra nota, nunca consulta SEFAZ, nunca interpreta manifestação.
+  function nfDaAbertura(href) {
     try {
-      const url = `/flex/comercial/recebimentoMercadorias/prosseguirComRecebimento.action?nfKey=${encodeURIComponent(nf)}`;
-      const resposta = await fetch(url, {
-        method:'GET', credentials:'same-origin', redirect:'follow', cache:'no-store',
-        headers:{Accept:'text/html,application/xhtml+xml'}, signal:controller.signal
-      });
-      const recebeuCabecalhosEm = performance.now();
-      if (!resposta.ok) {
-        if (geracao === estado.geracao) {
-          estado.falhasTemporarias.set(nf, Date.now() + (resposta.status === 429 ? 10*60e3 : 4*60e3));
-          estado.falhadas.add(nf);
-          estado.erros++;
-          if ([429,502,503,504].includes(resposta.status)) {
-            // Não insistir com três requisições quando o servidor pede alívio.
-            estado.recuoAte = Date.now() + (resposta.status === 429 ? 30e3 : 10e3);
-            estado.respostasLimitadas++;
-            console.warn('[SEFAZ independente] Bluesoft limitando consultas', resposta.status);
-          }
-        }
-        return;
-      }
-      const html = await resposta.text();
-      const recebeuCorpoEm = performance.now();
-      if (!telaAtiva() || !estado.ligado || geracao !== estado.geracao || controller.signal.aborted) return;
-      const destino = new URL(resposta.url || url, 'https://erp.bluesoft.com.br');
-      const login = /login|autenticacao|signin/i.test(destino.pathname) ||
-        (html.length < 15000 && /<input[^>]+type=["']password["']/i.test(html));
-      if (login) {
-        estado.falhasTemporarias.set(nf, Date.now() + 4 * 60e3);
-        estado.falhadas.add(nf);
-        return;
-      }
-      const prova = evidenciasNoHtml(html);
-      salvarEstado(nf, prova.confirmada ? CANCELADO : INCONCLUSIVO);
-      estado.sessao++;
-      estado.concluidas.add(nf);
-      estado.falhadas.delete(nf);
-      estado.totalConcluidas++;
-      registrarTempo(estado.duracoes, recebeuCorpoEm-iniciouEm);
-      registrarTempo(estado.temposServidor, recebeuCabecalhosEm-iniciouEm);
-      registrarTempo(estado.temposCorpo, recebeuCorpoEm-recebeuCabecalhosEm);
-    } catch (erro) {
-      if (geracao === estado.geracao) {
-        estado.erros++;
-        estado.falhadas.add(nf);
-        if (erro?.name !== 'AbortError') console.warn('[SEFAZ independente] Falha consultando NF', nf, erro);
-        estado.falhasTemporarias.set(nf, Date.now() + 2 * 60e3);
-      }
-    } finally {
-      clearTimeout(timeout);
-      if (estado.emConsulta.get(nf) === controller) estado.emConsulta.delete(nf);
-      atualizarCabecalho();
-      if (estado.ligado && geracao === estado.geracao) agendarBomba(ESPERA_ENTRE_CONSULTAS);
+      const url=new URL(href);
+      if(url.origin!=='https://erp.bluesoft.com.br'||url.pathname.replace(/\/{2,}/g,'/')!=='/flex/comercial/recebimentoMercadorias/prosseguirComRecebimento.action')return '';
+      const ids=url.searchParams.getAll('nfKey');
+      return ids.length===1&&idValido(ids[0])?ids[0]:'';
+    }catch(_){return '';}
+  }
+  function mensagemCancelamentoConfirmado(texto) {
+    const t=normal(texto);
+    // As duas provas devem constar na MESMA mensagem nativa. Rejeição não é cancelamento.
+    if(/consumo indevido|rejeicao\s*:|nao esta autorizada|nao esta cancelada/.test(t))return false;
+    return /^a\s+nf[\s.\-]*e\s+nao\s+pode\s+ser\s+recebida\s+(?:porque|pois)\s+(?:ja\s+)?esta\s+cancelada\s+na\s+sefaz[.!]?\s*a\s+resposta\s+da\s+sefaz\s*foi\s*:\s*cancelamento\s+de\s+nf[\s.\-]*e\s+homologado[.!]?$/.test(t);
+  }
+  function capturarAbertura(win,doc,nf) {
+    if(!nf||nfDaAbertura(win.location.href)!==nf)return false;
+    if(lerCache(win.localStorage).get(nf)?.[0]==='C')return true;
+    const mensagens=doc.querySelectorAll('.errorBox li,.toast-message,.toast-body,.noty_body,.ui-pnotify-text,[role="alert"]');
+    if(![...mensagens].some(el=>mensagemCancelamentoConfirmado(el.textContent)))return false;
+    try{
+      const r=persistirNovas(win.localStorage,[nf]);
+      if(r.mapa.get(nf)?.[0]!=='C')return false;
+      if(r.novas)console.info('[Canceladas grade] Cancelamento homologado capturado na abertura:',nf);
+      return true;
+    }catch(e){console.warn('[Canceladas grade] Falha ao gravar cancelamento da abertura:',e);return false;}
+  }
+  function observarAbertura(win,doc,nf) {
+    // Não depende de visibilidade: a própria Bluesoft oculta a errorBox após 20 s.
+    let obs;
+    function conferir(){if(capturarAbertura(win,doc,nf))obs?.disconnect();}
+    obs=new win.MutationObserver(conferir);
+    obs.observe(doc,{childList:true,subtree:true,characterData:true});
+    conferir();
+    // Só precisa acompanhar a montagem inicial da mensagem nativa; não faz polling.
+    win.setTimeout(()=>obs.disconnect(),30000);
+    return obs;
+  }
+  function instalar(win) {
+    let doc;try{doc=win.document;if(!doc||doc[INSTANCE])return;doc[INSTANCE]=true;}catch(_){return;}
+    const nfAbertura=nfDaAbertura(win.location.href);
+    if(nfAbertura){observarAbertura(win,doc,nfAbertura);return;}
+    let timer=null, resultadoAnterior=null, totalNovas=0;
+    const frames=new WeakSet();
+    function descobrirFrames(){for(const f of doc.querySelectorAll('iframe,frame')){if(!frames.has(f)){frames.add(f);f.addEventListener('load',()=>{try{instalar(f.contentWindow);}catch(_){}});}try{instalar(f.contentWindow);}catch(_){}}}
+    function executar(){
+      timer=null;const t=tela(doc);if(!t){resultadoAnterior=null;return;}
+      try {
+        if(resultadoAnterior!==t.resultado){resultadoAnterior=t.resultado;totalNovas=0;}
+        instalarEstilo(doc);
+        const l=linhas(t.resultado), cache=lerCache(win.localStorage), novasIds=[];
+        for(const [nf,trs] of l)if(cache.get(nf)?.[0]!=='C'&&trs.some(evidencia))novasIds.push(nf);
+        let final=cache,erro='';
+        try{if(novasIds.length){const res=persistirNovas(win.localStorage,novasIds);final=res.mapa;totalNovas+=res.novas;}}catch(e){erro=String(e.message||e);for(const nf of novasIds)final.set(nf,['C',Date.now()]);console.warn('[Canceladas grade] Não foi possível persistir:',e);}
+        let confirmadas=0;for(const [nf,trs] of l){const c=final.get(nf)?.[0]==='C';if(c)confirmadas++;for(const tr of trs)tr.classList.toggle(MARCA,c);}
+        painel(doc,t.resultado,agendar,l.size,confirmadas,totalNovas,erro);
+      }catch(e){console.warn('[Canceladas grade] Falha de leitura:',e);}
     }
-  }
-
-  function proximaNf() {
-    for (const nf of estado.descobertas.keys()) {
-      if (estado.emConsulta.has(nf)) continue;
-      if (cacheValido(nf)) continue;
-      if ((estado.falhasTemporarias.get(nf) || 0) > Date.now()) continue;
-      return nf;
-    }
-    return '';
-  }
-
-  // Fila rápida: inicia duas consultas assim que existem notas disponíveis.
-  // A varredura do DOM serve APENAS para descobrir novas linhas.
-  let bombaTimer = null;
-  function agendarBomba(ms = 0) {
-    if (bombaTimer || !estado.ligado) return;
-    bombaTimer = setTimeout(() => { bombaTimer = null; despacharBomba(); }, ms);
-  }
-  function despacharBomba() {
-    if (!telaAtiva() || !estado.ligado || modalAberta() || estado.buscaAguardada) return;
-    if (estado.emConsulta.size >= limiteSimultaneo()) return;
-    if (Date.now() < estado.recuoAte) { agendarBomba(Math.max(500, estado.recuoAte-Date.now())); return; }
-    const aguardar = ESPERA_ENTRE_CONSULTAS - (Date.now() - estado.ultimoInicio);
-    if (aguardar > 0) { agendarBomba(aguardar); return; }
-    const nf = proximaNf();
-    if (!nf) return;
-    consultarDetalhe(nf); // síncrono até registrar a NF em emConsulta
-    if (estado.emConsulta.size < limiteSimultaneo()) agendarBomba(ESPERA_ENTRE_CONSULTAS);
-  }
-
-  function usuarioInteragindo() { return Date.now() - estado.ultimoHumano < 9000; }
-  function modalAberta() {
-    return !!document.querySelector('#modal-manifestacao.show, #modal-manifestacao.in, .modal.show, .modal.in');
-  }
-
-  function encontrarRolagem(linhas) {
-    const primeira = linhas.values().next().value;
-    if (!primeira) return null;
-    let sc = primeira.parentElement;
-    while (sc && sc !== document.body) {
-      const st = getComputedStyle(sc);
-      if (/(auto|scroll)/.test(st.overflowY) && sc.scrollHeight > sc.clientHeight + 100) return sc;
-      sc = sc.parentElement;
-    }
-    const pagina = document.scrollingElement || document.documentElement;
-    return pagina.scrollHeight > pagina.clientHeight + 100 ? pagina : null;
-  }
-
-  async function descobrirRolando(linhas) {
-    if (!telaAtiva() || !estado.ligado || estado.rolando || usuarioInteragindo() || modalAberta()) return;
-    if (Date.now() - estado.ultimoScrollAutomatico < 5000) return;
-    if (estado.descobertas.size >= 5000) return;
-    const sc = encontrarRolagem(linhas);
-    if (!sc) return;
-    estado.ultimoScrollAutomatico = Date.now();
-    const max = sc.scrollHeight - sc.clientHeight;
-    if (max <= 0) return;
-    const pos = estado.cursor.elemento === sc ? estado.cursor.posicao : 0;
-    let proxima = Math.min(max, pos + Math.max(120, Math.floor(sc.clientHeight * .78)));
-    if (proxima <= pos) { // chegou ao final da grade; não fica voltando infinitamente.
-      estado.ultimoScrollAutomatico = Date.now() + 60000;
-      return;
-    }
-    estado.cursor = {elemento:sc, posicao:proxima};
-    estado.rolando = true;
-    const original = sc.scrollTop;
-    const humanoAntes = estado.ultimoHumano;
-    const geracao = estado.geracao;
-    try {
-      sc.scrollTop = proxima;
-      sc.dispatchEvent(new Event('scroll',{bubbles:true}));
-      await new Promise(resolve => setTimeout(resolve, 550));
-      if (telaAtiva() && geracao === estado.geracao) guardarDescobertas(linhasAtuais());
-    } finally {
-      if (estado.ultimoHumano === humanoAntes) sc.scrollTop = original;
-      estado.rolando = false;
-    }
-  }
-
-  let agendado = null;
-  function agendarVarredura(ms = 260) {
-    if (agendado) return;
-    agendado = setTimeout(() => { agendado = null; ciclo().catch(e => console.warn('[SEFAZ independente]',e)); }, ms);
-  }
-
-  async function ciclo() {
-    if (estado.ciclo) return;
-    estado.ciclo = 1;
-    try {
-      const atual = telaAtiva();
-      if (!atual) {
-        if (telaAnterior) {
-          descartarFilaDaPesquisa();
-          estado.buscaAguardada = null;
-          estado.totalRodape = null;
-          estado.ultimaLeituraTotalEm = 0;
-          telaAnterior = null;
-        }
-        return;
+    function agendar(ms=100){if(timer!==null)return;timer=win.setTimeout(executar,ms);}
+    function elemento(n){return n?.nodeType===1?n:n?.parentElement;}
+    function temEstrutura(n){return n?.nodeType===1&&(n.matches('iframe,frame,#resultado,form#formIndex')||!!n.querySelector('iframe,frame,#resultado,form#formIndex'));}
+    const obs=new win.MutationObserver(ms=>{
+      const t=tela(doc);let scan=false,framesMudaram=false;
+      for(const m of ms){const e=elemento(m.target);const dentro=!!(t&&e&&t.resultado.contains(e));
+        if(m.type==='childList'){
+          const nodes=[...m.addedNodes,...m.removedNodes];
+          if(nodes.some(temEstrutura)){framesMudaram=true;scan=true;}
+          if(dentro && !e?.closest(`#${BOTAO}`) && nodes.some(n=>n.nodeType===3?!!e?.closest('tr.logs,td.colunaDeStatus,.iconeNota'):n.nodeType===1&&n.id!==BOTAO&&(n.matches('tr,tbody,table,td.colunaDeStatus,.iconeNota,img,li')||n.querySelector('tr,td.colunaDeStatus,img,li'))))scan=true;
+        }else if(dentro && e && !e.closest(`#${BOTAO}`) && (e.closest('tr.logs,td.colunaDeStatus,.iconeNota')||e.matches(INPUT)||e.matches('tr,tbody,table')||e===t.resultado))scan=true;
       }
-      if (!telaAnterior || telaAnterior.form !== atual.form || telaAnterior.resultado !== atual.resultado) {
-        descartarFilaDaPesquisa();
-        estado.buscaAguardada = null;
-        estado.totalRodape = null;
-        estado.ultimaLeituraTotalEm = 0;
-        carregarCache();
-        telaAnterior = atual;
-      }
-      garantirCabecalho();
-      observarTotalDaPesquisa();
-      const linhas = linhasAtuais();
-      const aguardando = estado.buscaAguardada;
-      if (aguardando) {
-        const atual = [...linhas.keys()].sort().join(',');
-        if (atual === aguardando.assinatura && Date.now() < aguardando.ate) {
-          atualizarCabecalho(); return;
-        }
-        estado.buscaAguardada = null;
-        // O novo resultado substituiu a tabela anterior. Descartar linhas vistas
-        // durante a transição antes de liberar qualquer consulta.
-        estado.descobertas.clear();
-      }
-      if (estado.totalRodape !== null && linhas.size > estado.totalRodape) {
-        // Rodapé novo, tabela antiga: aguardar substituição da grade.
-        atualizarCabecalho();
-        return;
-      }
-      guardarDescobertas(linhas);
-      atualizarCabecalho();
-      if (!estado.ligado || modalAberta()) return;
-      agendarBomba(0);
-      if (!usuarioInteragindo() && linhas.size) descobrirRolando(linhas);
-    } finally { estado.ciclo = 0; }
-  }
-
-  function novaPesquisa() {
-    const assinatura = [...linhasAtuais().keys()].sort().join(',');
-    descartarFilaDaPesquisa();
-    estado.buscaAguardada = {assinatura, ate:Date.now()+4200};
-    estado.totalRodape = null; // próximo rodapé valerá apenas para a nova pesquisa.
-    estado.ultimaLeituraTotalEm = 0;
-    atualizarCabecalho();
-    agendarVarredura(450);
-  }
-
-  function observar() {
-    document.addEventListener('click', evento => {
-      const el = evento.target?.closest?.('button, input[type="submit"], input[type="button"], a');
-      const atual = telaAtiva();
-      if (!el || el.id === BOTAO_ID || !atual || !atual.form.contains(el)) return;
-      const titulo = normal([
-        el.textContent, el.value, el.getAttribute('title'),
-        el.getAttribute('aria-label')
-      ].filter(Boolean).join(' '));
-      if (/\b(buscar|pesquisar)\b/.test(titulo)) novaPesquisa();
-    }, true);
-    // Enter no formulário de filtros também inicia uma nova pesquisa.
-    document.addEventListener('submit', evento => {
-      const atual = telaAtiva();
-      if (!atual || evento.target !== atual.form) return;
-      novaPesquisa();
-    }, true);
-    for (const tipo of ['pointerdown','wheel','keydown','touchstart']) {
-      document.addEventListener(tipo, () => {estado.ultimoHumano=Date.now();}, {capture:true,passive:tipo!=='keydown'});
-    }
-    const obs = new MutationObserver(mudancas => {
-      if (mudancas.some(m => [...m.addedNodes].some(n => n instanceof Element &&
-        (n.matches?.('tr, tbody, table, .scrollGrid') || n.querySelector?.('tr input[name^="notaFiscalKey"]'))))) {
-        agendarVarredura(420);
-      }
+      if(framesMudaram)descobrirFrames();
+      if(t&&(scan||resultadoAnterior!==t.resultado))agendar();
+      else if(!t)resultadoAnterior=null;
     });
-    obs.observe(document.body, {childList:true,subtree:true});
-    setInterval(() => agendarVarredura(20), 3200);
+    obs.observe(doc,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['title','alt','src','normalicon','value','hidden','style']});
+    doc.addEventListener('click',e=>{if(e.target?.closest?.('#btnBuscar'))agendar(150);},true);
+    doc.addEventListener('submit',e=>{if(e.target===tela(doc)?.form)agendar(150);},true);
+    win.addEventListener('storage',e=>{if(e.key===CACHE||e.key===null)agendar(0);});
+    descobrirFrames();agendar(0);
   }
-
-  carregarCache();
-  estilos();
-  observar();
-  agendarVarredura(200);
-  // NÃO chama Firebase, não depende de eventos dos compradores e não cria C? nas linhas.
-  } // iniciar
+  instalar(window);
 })();
