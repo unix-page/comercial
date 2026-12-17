@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bluesoft • Comprador na Consulta de NF-e
 // @namespace    clncentral/bluesoft-comprador-nfe
-// @version      2.9.1
+// @version      2.9.2
 // @description  CRF: catálogo dinâmico de setores, revalidação seletiva, identidade nativa da caixa e integrações preservadas.
 // @author       CLN Central
 // @match        https://erp.bluesoft.com.br/flex/operacao/consultaErrosImportacaoNfe/index.action*
@@ -11,12 +11,12 @@
 // @require      https://www.gstatic.com/firebasejs/10.12.5/firebase-auth-compat.js
 // @require      https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js
 // ==/UserScript==
-// robo_compradores.js — teste local 2.9.1
+// robo_compradores.js — teste local 2.9.2
 
 (function () {
     "use strict";
 
-    // CRF 2.9.1 — catálogo oficial via tela 111. O mapa legado abaixo é
+    // CRF 2.9.2 — catálogo oficial via tela 111. O mapa legado abaixo é
     // usado EXCLUSIVAMENTE para identificar quais caches da v2.8 ficaram antigos.
     // Nunca é usado para atribuir comprador ou publicar catálogo.
     const MAPA_LEGADO_280 = Object.freeze({
@@ -205,7 +205,7 @@
     const REVISAO_APURACAO_COMPRADORES_NF = 2;
     // v2.8: revisão independente da estrutura da NF; não invalida o cache de setores.
     const VERSAO_DADOS_ITENS_NF = 1;
-    const TTL_ITENS_SEM_CADASTRO_MS = 60 * 1000;
+    const TTL_ITENS_SEM_CADASTRO_MS = 5 * 60 * 1000;
     const TTL_ITENS_FALLBACK_MS = 60 * 1000;
     const MODO_PADRAO = "firebase";
 
@@ -216,7 +216,7 @@
     // Produto conhecido localmente: 0 Firebase.
     // A geração global é consultada no máximo a cada 30 min por navegador.
     const CACHE_TTL_NOTAS_MS = 7 * 24 * 60 * 60 * 1000;
-    const CACHE_TTL_PRODUTOS_MS = 6 * 60 * 60 * 1000;
+    const CACHE_TTL_PRODUTOS_MS = 24 * 60 * 60 * 1000;
     const TTL_GERACAO_FIREBASE_MS = 30 * 60 * 1000;
     const TTL_SYNC_RELACOES_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -304,7 +304,7 @@
     // A v2.4 consulta diretamente o JSON interno que alimenta o Confronto NF-e x Pedido.
     // O iframe antigo continua disponível SOMENTE como fallback automático.
     const TEMPO_LIMITE_ENDPOINT_MS = 12 * 1000;
-    const JANELA_RAPIDA_NOTA_FIREBASE_MS = 250;
+    const JANELA_RAPIDA_NOTA_FIREBASE_MS = 2500;
     const MAX_FALHAS_ENDPOINT_CONSECUTIVAS = 3;
     const TTL_SUSPENSAO_ENDPOINT_MS = 5 * 60 * 1000;
     let falhasEndpointConsecutivas = 0;
@@ -360,6 +360,92 @@
     let notasEmProcessamento = 0;
     const iframesAtivos = new Set();
     let cache = carregarCache();
+    const economia292 = {local:0, indexedDB:0, leiturasNF:0, leiturasProduto:0, leiturasTransacao:0, gravacoesNF:0, gravacoesProduto:0, gravacoesMetadados:0, gravacoesRelacoes:0, leiturasGeracao:0, evitadas:0, falhas:0, bluesoftNF:0, timeoutNF:0, revalidacoes:0, ultimoErro:""};
+    const remotas292 = new Map(), pendentes292 = new Map(), confirmadas292 = new Map(), forcarEstrutura292 = new Set();
+    let dbLocal292 = null, drenando292 = false, filaPronta292 = false, dbDisponivel292 = false;
+    function abrirLocal292(){
+        if(!dbLocal292) dbLocal292=new Promise(resolve=>{
+            try {const r=indexedDB.open("crf-compradores-292",1);
+                r.onupgradeneeded=()=>{for(const n of ["notas","pendentes","confirmadas"]) if(!r.result.objectStoreNames.contains(n)) r.result.createObjectStore(n);};
+                r.onsuccess=()=>{dbDisponivel292=true;resolve(r.result);}; r.onerror=r.onblocked=()=>resolve(null);
+            }catch(_){resolve(null);}
+        }); return dbLocal292;
+    }
+    async function local292(store,key,value){
+        const db=await abrirLocal292(); if(!db)return null;
+        return new Promise(resolve=>{try{
+            const t=db.transaction(store,value===undefined?"readonly":"readwrite"), o=t.objectStore(store);
+            const r=value===undefined?o.get(key):value===null?o.delete(key):o.put(value,key);
+            t.oncomplete=()=>resolve(value===undefined?r.result??null:true); t.onerror=t.onabort=()=>resolve(null);
+        }catch(_){resolve(null);}});
+    }
+    async function snapshot292(nf,dados){
+        const db=await abrirLocal292();if(!db)return false;
+        return new Promise(resolve=>{try{
+            const t=db.transaction("notas","readwrite"),o=t.objectStore("notas"),r=o.get(nf);
+            r.onsuccess=()=>{const ant=r.result;if(!ant || (geracaoDoRegistro(dados)>=geracaoDoRegistro(ant) && Number(dados.dadosItensNf?.coletadoEm||0)>=Number(ant.dadosItensNf?.coletadoEm||0)))o.put(dados,nf);};
+            t.oncomplete=()=>resolve(true);t.onerror=t.onabort=()=>resolve(false);
+        }catch(_){resolve(false);}});
+    }
+    async function iniciarFila292(){
+        const db=await abrirLocal292();
+        if(db) await new Promise(resolve=>{try{const r=db.transaction("pendentes").objectStore("pendentes").openCursor(); r.onsuccess=()=>{const c=r.result;if(!c){resolve();return;}if(!pendentes292.has(String(c.key)))pendentes292.set(String(c.key),c.value);c.continue();};r.onerror=()=>resolve();}catch(_){resolve();}});
+        filaPronta292=true; drenar292();
+    }
+    function assinaturaNota292(d){
+        const itens={...d.dadosItensNf}; delete itens.coletadoEm; delete itens.origem;
+        return hashCurto(JSON.stringify([itens,d.produtosSetores,d.compradores,d.geracaoDados,d.fornecedorCnpj,d.loja,d.revisaoApuracaoCompradores]));
+    }
+    function estrutura292(d,nf){
+        if(!dadosItensValidos(d?.dadosItensNf,nf,false))return null;
+        const produtos=produtosDosItensNf(d.dadosItensNf);
+        return {produtos,dadosItensNf:d.dadosItensNf,salvoEm:d.dadosItensNf.coletadoEm,motivo:produtos.length?"":"Sem produto cadastrado"};
+    }
+    async function drenar292(){
+        if(drenando292||!filaPronta292||!pendentes292.size)return;
+        drenando292=true;
+        try{
+            const db=await obterFirestore();
+            for(const [nf,p] of [...pendentes292].filter(([,v])=>v.proxima<=Date.now()).slice(0,12)){
+                if(p.dados.geracaoDados<geracaoDadosAtual || !catalogoVigente() || !p.dados.produtosSetores.every(x=>registroSetorAtual(x,p.dados.mapaAssinatura))) {
+                    if(!catalogoVigente())break;
+                    if(pendentes292.get(nf)===p){pendentes292.delete(nf);await local292("pendentes",nf,null);}continue;
+                }
+                try{
+                    const ref=db.collection("notas").doc(nf);
+                    const resultado=await db.runTransaction(async tx=>{
+                        economia292.leiturasTransacao++;
+                        const snap=await tx.get(ref), remoto=snap.exists?snap.data():null;
+                        if(remoto && (geracaoDoRegistro(remoto)>p.dados.geracaoDados || Number(remoto.dadosItensNf?.coletadoEm||0)>p.dados.dadosItensNf.coletadoEm))return "mais-novo";
+                        if(remoto?.assinaturaEstrutura292===p.dados.assinaturaEstrutura292 && dadosItensValidos(remoto.dadosItensNf,nf,false))return "igual";
+                        // Pendências iguais não geram escrita periódica; o cache local conserva a nova conferência.
+                        if(remoto?.assinaturaEstrutura292===p.dados.assinaturaEstrutura292 && p.dados.dadosItensNf.possuiItemSemCadastro)return "igual";
+                        tx.set(ref,p.dados,{merge:true});return "gravado";
+                    });
+                    if(resultado==="gravado"){economia292.gravacoesNF++;remotas292.set(nf,p.dados);}else economia292.evitadas++;
+                    if(resultado!=="mais-novo"){
+                        const c={assinatura:p.dados.assinaturaEstrutura292,em:Date.now()};confirmadas292.set(nf,c);await local292("confirmadas",nf,c);
+                    }
+                    if(pendentes292.get(nf)===p){pendentes292.delete(nf);await local292("pendentes",nf,null);}
+                }catch(e){economia292.falhas++;economia292.ultimoErro=resumirErro(e);p.tentativas=(p.tentativas||0)+1;p.proxima=Date.now()+Math.min(30*60000,60000*2**Math.min(5,p.tentativas-1));if(pendentes292.get(nf)===p)await local292("pendentes",nf,p);console.warn("[CRF 2.9.2] NF pendente de sincronização",nf,economia292.ultimoErro);break;}
+            }
+        }catch(e){economia292.falhas++;economia292.ultimoErro=resumirErro(e);}
+        finally{drenando292=false;}
+    }
+    async function publicar292(nf,dados){
+        dados.assinaturaEstrutura292=assinaturaNota292(dados);
+        const sig=dados.assinaturaEstrutura292;
+        await snapshot292(nf,dados);
+        const remoto=remotas292.get(nf);
+        if(remoto?.assinaturaEstrutura292===sig && (dadosItensValidos(remoto.dadosItensNf,nf,false)||dados.dadosItensNf.possuiItemSemCadastro)){economia292.evitadas++;return;}
+        const c=confirmadas292.get(nf)||await local292("confirmadas",nf);
+        if(c?.assinatura===sig && (!remoto || remoto.assinaturaEstrutura292===sig) && Date.now()-c.em<CACHE_TTL_NOTAS_MS){economia292.evitadas++;return;}
+        const anterior=pendentes292.get(nf);
+        if(anterior && (anterior.dados.dadosItensNf.coletadoEm>dados.dadosItensNf.coletadoEm || anterior.dados.assinaturaEstrutura292===sig))return;
+        const p={dados,tentativas:0,proxima:0};pendentes292.set(nf,p);await local292("pendentes",nf,p);drenar292();
+    }
+    setInterval(drenar292,15000);
+    iniciarFila292();
     let observadorVisibilidade = null;
     let agendamentoVarredura = null;
     let resizeJaDisparado = false;
@@ -1123,6 +1209,7 @@
                 { merge: true }
             );
 
+            economia292.gravacoesMetadados++;
             marcarMetadadosNfSincronizados(metadados);
             return true;
         } catch (erro) {
@@ -1262,7 +1349,7 @@
     }
 
     // Diagnóstico local para suporte. Nenhuma consulta ou escrita adicional.
-    window.__crfDiagnosticoCompradores = () => JSON.parse(JSON.stringify({versao:"2.9.1",catalogoVigente:catalogoVigente(),erroCatalogo,coletadoEm:catalogo?.coletadoEm||null,setores:Object.values(catalogo?.porKey||{}),compradores:Object.values(MAPA_DE_COMPRADORES).filter((n,i,a)=>a.indexOf(n)===i),produtosLocais:Object.keys(cache.produtos).length,produtosPendentes:Object.entries(cache.produtos).filter(([,p])=>!registroSetorAtual(p)).map(([codigo,p])=>({codigo,setorKey:p.setorKey,comprador:p.compradorSalvo||p.comprador||"",motivo:"Vínculo a confirmar"})),notasLocais:Object.keys(cache.notas).length}));
+    window.__crfDiagnosticoCompradores = () => JSON.parse(JSON.stringify({versao:"2.9.2",catalogoVigente:catalogoVigente(),erroCatalogo,coletadoEm:catalogo?.coletadoEm||null,setores:Object.values(catalogo?.porKey||{}),compradores:Object.values(MAPA_DE_COMPRADORES).filter((n,i,a)=>a.indexOf(n)===i),produtosLocais:Object.keys(cache.produtos).length,produtosPendentes:Object.entries(cache.produtos).filter(([,p])=>!registroSetorAtual(p)).map(([codigo,p])=>({codigo,setorKey:p.setorKey,comprador:p.compradorSalvo||p.comprador||"",motivo:"Vínculo a confirmar"})),notasLocais:Object.keys(cache.notas).length,economia:{...economia292,pendentes:pendentes292.size, indexedDBDisponivel:dbDisponivel292}}));
     // Diagnóstico de leitura local, não consulta nem altera a NF/Firebase.
     window.__clnDiagnosticoItensNf = nfKey => {
         const chave = String(nfKey || "");
@@ -2081,6 +2168,10 @@
             );
 
             if (!catalogoVigente()) continue; // metadados/SEFAZ acima permanecem independentes
+            const e292=estados.get(notaFiscalKey), d292=e292?.dadosItensNf;
+            if(d292 && ["concluido","vazio"].includes(e292.tipo) && !dadosItensValidos(d292,notaFiscalKey) && linha.getClientRects().length && linha.getBoundingClientRect().bottom>=-250 && linha.getBoundingClientRect().top<=innerHeight+250 && nfPermitidaNoModoRelatorio(notaFiscalKey)){
+                if(!notasNaFila.has(notaFiscalKey)&&!consultasNfAtivasCRF.has(notaFiscalKey)&&!renovacoesNfCRF.has(notaFiscalKey)){economia292.revalidacoes++;enfileirarNota(notaFiscalKey,true);}continue;
+            }
             if (
                 linha.dataset.clnCompradorNota === notaFiscalKey &&
                 linha.querySelector(`td.${CLASSE_CELULA}`)
@@ -2124,6 +2215,7 @@
                     dadosItensNf: notaCache.dadosItensNf,
                     cache: true
                 });
+                gravarNotaFirebase(notaFiscalKey,notaCache,[],obterFornecedorDaLinha(linha)).catch(()=>{});
                 return;
             }
 
@@ -2143,6 +2235,7 @@
                     }));
                     const estado = criarEstadoTodosProdutos(notaCache, resultados, true);
                     estado.fonte = "local";
+                    economia292.local++;
                     definirEstado(notaFiscalKey, estado);
                     // Atualiza a NF compartilhada em segundo plano na nova revisão,
                     // sem abrir cadastros nem fazer leituras de produtos.
@@ -2395,7 +2488,9 @@
         if (!forcar && lerModoFonte() === "firebase") {
             const estadoLocal = obterEstadoLocalDaNf(notaFiscalKey);
             if (estadoLocal) {
+                economia292.local++;
                 definirEstado(notaFiscalKey, estadoLocal);
+                gravarNotaFirebase(notaFiscalKey,{produtos:produtosDosItensNf(estadoLocal.dadosItensNf),dadosItensNf:estadoLocal.dadosItensNf},estadoLocal.produtoCompradores,obterFornecedorDaLinha(linhaDaNotaFiscalKey(notaFiscalKey))).catch(()=>{});
                 return;
             }
         }
@@ -2564,6 +2659,7 @@ function resultadosDaNotaFirebase(registro, notaCache) {
             setorKey: String(salvo.setorKey).trim(),
             setorDescricao: limparEspacos(salvo.setorDescricao || ""),
             fonte: "firebase-nf",
+            produtoPrincipalKey: salvo.produtoPrincipalKey || null,
             setorVersao: versaoSetor(setorAtual(salvo.setorKey)),
             compradorSalvo: MAPA_DE_COMPRADORES[salvo.setorKey],
             geracaoDados: geracaoDoRegistro(registro),
@@ -2656,18 +2752,21 @@ async function consultarNota(notaFiscalKey) {
     if (!catalogoVigente() && !await atualizarCatalogo()) throw new Error("Catálogo de setores indisponível; comprador não confirmado");
     const modo = lerModoFonte();
     const fornecedor = obterFornecedorDaLinha(linhaDaNotaFiscalKey(notaFiscalKey));
+    const forcarEstrutura=forcarEstrutura292.delete(notaFiscalKey);
 
-    if (modo === "firebase") {
+    if (modo === "firebase" && !forcarEstrutura) {
         const estadoLocal = obterEstadoLocalDaNf(notaFiscalKey);
         if (estadoLocal) {
+            economia292.local++;
             definirEstado(notaFiscalKey, estadoLocal);
+            gravarNotaFirebase(notaFiscalKey,{produtos:produtosDosItensNf(estadoLocal.dadosItensNf),dadosItensNf:estadoLocal.dadosItensNf},estadoLocal.produtoCompradores,fornecedor).catch(()=>{});
             return;
         }
     }
 
-    let notaCache = cache.notas[notaFiscalKey];
+    let notaCache = forcarEstrutura ? null : cache.notas[notaFiscalKey];
     let notaFirebase = null;
-    if (!estruturaNotaValida(notaCache, notaFiscalKey)) {
+    if (!forcarEstrutura && !estruturaNotaValida(notaCache, notaFiscalKey)) {
         const estruturaLocal = obterEstruturaLocalDaNf(notaFiscalKey);
         if (estruturaLocal) {
             notaCache = estruturaLocal;
@@ -2676,11 +2775,19 @@ async function consultarNota(notaFiscalKey) {
         }
     }
 
-    if (!estruturaNotaValida(notaCache, notaFiscalKey) && modo === "firebase") {
+    if (!forcarEstrutura && !estruturaNotaValida(notaCache, notaFiscalKey) && modo === "firebase") {
         // Reutiliza compradores já apurados, mas NUNCA usa a lista legada como
         // prova de itens faturados/sem cadastro. Uma consulta direta migra a NF.
-        try { notaFirebase = await buscarNotaFirebaseComJanelaRapida(notaFiscalKey); }
-        catch (_) { /* segue pela Bluesoft */ }
+        const anterior = notaCache?.dadosItensNf;
+        const local = await local292("notas",String(notaFiscalKey));
+        const estrutura = estrutura292(local,notaFiscalKey);
+        if(estrutura){notaCache=estrutura;notaFirebase=local;economia292.indexedDB++;}
+        else if(!(anterior?.possuiItemSemCadastro || local?.dadosItensNf?.possuiItemSemCadastro)){
+            try { notaFirebase = await buscarNotaFirebaseComJanelaRapida(notaFiscalKey); } catch (_) {}
+            const compartilhada=estrutura292(notaFirebase,notaFiscalKey);
+            if(compartilhada)notaCache=compartilhada;
+        }
+        if(estruturaNotaValida(notaCache,notaFiscalKey)){cache.notas[notaFiscalKey]=notaCache;gravarCache();}
     }
 
     if (!estruturaNotaValida(notaCache, notaFiscalKey)) {
@@ -2702,6 +2809,7 @@ async function consultarNota(notaFiscalKey) {
             definirEstado(notaFiscalKey, { tipo: "carregando", mensagem: "Consultando produtos da NF-e…" });
         }
 
+        economia292.bluesoftNF++;
         const dadosItensNf = await buscarTodosProdutosDaNota(notaFiscalKey);
         const produtos = produtosDosItensNf(dadosItensNf);
         // Não aprender uma dica de produto único a partir de uma NF mista/incompleta.
@@ -2717,6 +2825,7 @@ async function consultarNota(notaFiscalKey) {
 
     if (!notaCache.produtos.length) {
         definirEstado(notaFiscalKey, { tipo: "vazio", mensagem: notaCache.motivo || "Sem produto cadastrado", dadosItensNf: notaCache.dadosItensNf });
+        gravarNotaFirebase(notaFiscalKey,notaCache,[],fornecedor).catch(()=>{});
         return;
     }
 
@@ -2879,6 +2988,7 @@ async function consultarNota(notaFiscalKey) {
 
         const db = await obterFirestore();
         const ref = db.collection("produtos").doc(DOCUMENTO_CONTROLE_GERACAO);
+        economia292.leiturasGeracao++;
         const snap = await ref.get();
         const geracaoRemota = snap.exists
             ? Math.max(GERACAO_PADRAO, Number(snap.data()?.geracao || GERACAO_PADRAO))
@@ -2894,17 +3004,22 @@ async function consultarNota(notaFiscalKey) {
 
     async function buscarNotaFirebase(notaFiscalKey) {
         const db = await obterFirestore();
+        economia292.leiturasNF++;
         const snap = await db.collection("notas").doc(String(notaFiscalKey)).get();
         if (!snap.exists) return null;
-        return { id: snap.id, ...snap.data() };
+        const d={ id:snap.id,...snap.data() }; remotas292.set(String(notaFiscalKey),d); if(remotas292.size>2000)remotas292.delete(remotas292.keys().next().value);
+        if(estrutura292(d,notaFiscalKey)){
+            snapshot292(String(notaFiscalKey),d).catch(()=>{});
+        }
+        return d;
     }
 
     async function buscarNotaFirebaseComJanelaRapida(notaFiscalKey) {
-        const consulta = buscarNotaFirebase(notaFiscalKey).catch(() => null);
+        const consulta = buscarNotaFirebase(notaFiscalKey).catch(e => {economia292.falhas++;economia292.ultimoErro=resumirErro(e);return null;});
         let timer = null;
 
         const limite = new Promise(resolve => {
-            timer = setTimeout(() => resolve(null), JANELA_RAPIDA_NOTA_FIREBASE_MS);
+            timer = setTimeout(() => {economia292.timeoutNF++;resolve(null);}, JANELA_RAPIDA_NOTA_FIREBASE_MS);
         });
 
         try {
@@ -2933,100 +3048,20 @@ async function consultarNota(notaFiscalKey) {
     }
 
     async function gravarNotaFirebase(notaFiscalKey, notaCache, resultados, fornecedor) {
-        // Não alterar a estrutura Firestore nesta etapa, nem gravar lista incerta.
-        if (!dadosItensValidos(notaCache?.dadosItensNf, notaFiscalKey, false)) return;
-        try {
-            const db = await obterFirestore();
-            const codigos = Array.from(new Set(
-                (Array.isArray(notaCache?.produtos) ? notaCache.produtos : [])
-                    .map(p => String(p?.codigo || "").trim())
-                    .filter(Boolean)
-            ));
-            if (!codigos.length) return;
-
-            const lista = Array.isArray(resultados) ? resultados : [];
-            const porCodigo = new Map(lista.map(p => [String(p?.codigo || "").trim(), p]));
-            if (porCodigo.size < codigos.length || codigos.some(c => !porCodigo.has(c))) return;
-            const primeiro = porCodigo.get(codigos[0]);
-            const setorKey = String(primeiro?.setorKey || "").trim();
-            if (!setorKey) return;
-
-            const comprador = limparEspacos(MAPA_DE_COMPRADORES[setorKey] || "");
-            const agora = Date.now();
-            const produtosSetores = codigos.map(codigo => {
-                const p = porCodigo.get(codigo);
-                return {
-                    codigo,
-                    descricao: limparEspacos(p.descricao || ""),
-                    setorKey: String(p.setorKey || "").trim(),
-                    setorDescricao: limparEspacos(p.setorDescricao || ""),
-                    setorVersao: versaoSetor(setorAtual(p.setorKey)),
-                    comprador: MAPA_DE_COMPRADORES[p.setorKey] || ""
-                };
-            });
-            if (produtosSetores.some(p => !p.setorKey)) return;
-            const estadoCompleto = criarEstadoTodosProdutos(notaCache, lista, false);
-            if (estadoCompleto.tipo !== "concluido") return;
-
-            const dadosNota = {
-                nfKey: String(notaFiscalKey),
-                produtoPrincipalCodigo: codigos[0],
-                produtoCodigos: codigos,
-                produtosSetores,
-                compradores: estadoCompleto.compradores,
-                revisaoApuracaoCompradores: REVISAO_APURACAO_COMPRADORES_NF,
-                setorKey,
-                setorDescricao: limparEspacos(primeiro?.setorDescricao || ""),
-                comprador,
-                geracaoDados: geracaoDadosAtual,
-                mapaAssinatura: ASSINATURA_MAPA,
-                fornecedorCnpj: fornecedor?.cnpjNumeros || "",
-                fornecedorNome: fornecedor?.nome || "",
-                loja: fornecedor?.loja || "",
-                origem: "bluesoft",
-                atualizadoEmMs: agora
-            };
-
-            const descricaoPrincipal = limparEspacos(primeiro?.descricao || "");
-            if (descricaoPrincipal) dadosNota.produtoPrincipalDescricao = descricaoPrincipal;
-
-            // Aproveita a escrita que já aconteceria para incluir chave/status,
-            // evitando uma segunda escrita quando a análise do comprador termina rápido.
-            const linha = linhaDaNotaFiscalKey(notaFiscalKey);
-            const metadados = obterMetadadosNotaDaLinha(linha, notaFiscalKey);
-
-            if (metadados?.chaveAcesso) {
-                dadosNota.chaveAcesso = metadados.chaveAcesso;
-            }
-
-            if (metadados?.statusRecebimento) {
-                dadosNota.statusRecebimento = metadados.statusRecebimento;
-            }
-
-            if (metadados) {
-                dadosNota.metadadosLinhaAtualizadosEmMs = agora;
-            }
-
-            const chaveSyncNota = `N:${notaFiscalKey}:${hashCurto(JSON.stringify([dadosNota.produtosSetores,dadosNota.compradores,dadosNota.geracaoDados,dadosNota.fornecedorCnpj,dadosNota.loja]))}`;
-            if (syncRelacaoRecente(chaveSyncNota)) return;
-            await db.collection("notas").doc(String(notaFiscalKey)).set(
-                dadosNota,
-                { merge: true }
-            );
-
-            for(const k of Object.keys(syncRelacoes)) if(k.startsWith(`N:${notaFiscalKey}:`) && k!==chaveSyncNota) delete syncRelacoes[k];
-            marcarSyncRelacao([chaveSyncNota]);
-            if (metadados) {
-                cancelarAgendamentoSyncMetadados(notaFiscalKey);
-                marcarMetadadosNfSincronizados(metadados);
-            }
-        } catch (_) {
-            // NF compartilhada é um acelerador; falha aqui não afeta a consulta.
-        }
+        if(!dadosItensValidos(notaCache?.dadosItensNf,notaFiscalKey,false))return;
+        const codigos=produtosUnicosDaNota(notaCache).map(p=>p.codigo);
+        const lista=Array.isArray(resultados)?resultados:[];
+        const porCodigo=new Map(lista.map(p=>[String(p.codigo),p]));
+        if(codigos.some(c=>!registroSetorAtual(porCodigo.get(c))))return;
+        const produtosSetores=codigos.map(c=>{const p=porCodigo.get(c);return {codigo:c,descricao:limparEspacos(p.descricao||""),setorKey:String(p.setorKey),setorDescricao:limparEspacos(p.setorDescricao||""),setorVersao:versaoSetor(setorAtual(p.setorKey)),comprador:MAPA_DE_COMPRADORES[p.setorKey]||"",produtoPrincipalKey:p.produtoPrincipalKey||null};});
+        const primeiro=produtosSetores[0];
+        const dadosNota={nfKey:String(notaFiscalKey),produtoPrincipalCodigo:codigos[0]||"",produtoPrincipalDescricao:primeiro?.descricao||"",produtoCodigos:codigos,produtosSetores,compradores:[...new Set(produtosSetores.map(p=>p.comprador))],revisaoApuracaoCompradores:REVISAO_APURACAO_COMPRADORES_NF,setorKey:primeiro?.setorKey||"",setorDescricao:primeiro?.setorDescricao||"",comprador:primeiro?.comprador||"",geracaoDados:geracaoDadosAtual,mapaAssinatura:ASSINATURA_MAPA,fornecedorCnpj:fornecedor?.cnpjNumeros||"",fornecedorNome:fornecedor?.nome||"",loja:fornecedor?.loja||"",origem:"bluesoft",atualizadoEmMs:Date.now(),dadosItensNf:notaCache.dadosItensNf,pendenteCadastro:notaCache.dadosItensNf.possuiItemSemCadastro};
+        await publicar292(String(notaFiscalKey),dadosNota);
     }
 
     async function buscarProdutoFirebase(codigo) {
         const db = await obterFirestore();
+        economia292.leiturasProduto++;
         const snap = await db.collection("produtos").doc(String(codigo)).get();
         if (!snap.exists) return null;
         return { id: snap.id, ...snap.data() };
@@ -3084,6 +3119,7 @@ async function consultarNota(notaFiscalKey) {
             }
 
             await batch.commit();
+            economia292.gravacoesRelacoes+=marcadas.length;
             marcarSyncRelacao(marcadas);
         } catch (_) {
             // Não trava a consulta principal.
@@ -3136,6 +3172,7 @@ async function consultarNota(notaFiscalKey) {
                 { merge: true }
             );
 
+            economia292.gravacoesProduto++;
             // Fornecedor/vínculo não atrasam o comprador e não são regravados
             // na mesma máquina durante 7 dias.
             gravarFornecedorVinculoFirebase(codigo, descricao, fornecedor).catch(() => {});
@@ -3257,7 +3294,7 @@ async function consultarNota(notaFiscalKey) {
 
         const setores=document.createElement("button");
         setores.type="button"; setores.className="cln-fb-btn crf-setores"; setores.textContent="S";
-        setores.addEventListener("click",async e=>{e.preventDefault();e.stopPropagation();if(e.shiftKey){const url=URL.createObjectURL(new Blob([JSON.stringify(window.__crfDiagnosticoCompradores(),null,2)],{type:"text/plain;charset=utf-8"}));const a=document.createElement("a");a.href=url;a.download=`CRF_Compradores_v2.9.1_${Date.now()}.txt`;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),3000);return;}setores.disabled=true;try{await atualizarCatalogo(true);varrerTabela();processarFila();}finally{setores.disabled=false;atualizarControlesFirebase();}});
+        setores.addEventListener("click",async e=>{e.preventDefault();e.stopPropagation();if(e.shiftKey){const url=URL.createObjectURL(new Blob([JSON.stringify(window.__crfDiagnosticoCompradores(),null,2)],{type:"text/plain;charset=utf-8"}));const a=document.createElement("a");a.href=url;a.download=`CRF_Compradores_v2.9.2_${Date.now()}.txt`;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),3000);return;}setores.disabled=true;try{await atualizarCatalogo(true);varrerTabela();processarFila();}finally{setores.disabled=false;atualizarControlesFirebase();}});
         area.append(fonte, limpar, setores, flag);
         th.appendChild(area);
         atualizarControlesFirebase();
@@ -4185,6 +4222,10 @@ function criarEstadoConcluido(notaCache, resultadosProdutos, veioDoCache) {
             renderizarEstadoNaCelula(celula, notaFiscalKey, estado);
         }
     }
+    function botaoRevalidar292(nf){
+        const b=document.createElement("button");b.type="button";b.className="cln-comprador-nfe-repetir";b.textContent="Revalidar itens";b.title="Consulta direta à Bluesoft após cadastrar/reprocessar; não lê novamente a NF no Firebase.";
+        b.addEventListener("click",e=>{e.preventDefault();e.stopPropagation();if(consultasNfAtivasCRF.has(nf)||renovacoesNfCRF.has(nf)||notasNaFila.has(nf))return;forcarEstrutura292.add(nf);enfileirarNota(nf,true);});return b;
+    }
     function renderizarEstadoNaCelula(celula, notaFiscalKey, estado) {
         if (pausaModalManifestacao) return;
 
@@ -4253,6 +4294,7 @@ function criarEstadoConcluido(notaCache, resultadosProdutos, veioDoCache) {
                 alerta.style.color = "#b45309";
                 alerta.textContent = `⚠ ${dados.totalItensSemCadastro} item(ns) sem cadastro`;
                 celula.appendChild(alerta);
+                celula.appendChild(botaoRevalidar292(notaFiscalKey));
             }
             celula.title = montarDetalhes(estado);
             return;
@@ -4300,6 +4342,7 @@ function criarEstadoConcluido(notaCache, resultadosProdutos, veioDoCache) {
         }
 
         celula.appendChild(status);
+        if(estado.tipo==="vazio" && dados?.possuiItemSemCadastro)celula.appendChild(botaoRevalidar292(notaFiscalKey));
     }
     function montarDetalhes(estado) {
         const compradores = Array.isArray(estado?.compradores)
@@ -4332,7 +4375,7 @@ function criarEstadoConcluido(notaCache, resultadosProdutos, veioDoCache) {
             estado.fonte === "firebase" ? "Fonte: produto no Firebase compartilhado." : "",
             estado.fonte === "firebase-nf" ? "Fonte: NF conhecida no Firebase compartilhado." : "",
             estado.fonte === "local-nf" ? "Fonte: NF conhecida no cache local (zero Firebase)." : "",
-            estado.fonte === "bluesoft" ? "Fonte: Bluesoft; Firebase atualizado." : "",
+            estado.fonte === "bluesoft" ? "Fonte: Bluesoft; sincronização Firebase em segundo plano." : "",
             estado.fonte === "previa-fornecedor"
                 ? `~ Prévia local pelo fornecedor; conferindo a NF em segundo plano${estado.confirmacoesPrevia ? ` (${estado.confirmacoesPrevia} confirmação(ões) anterior(es))` : ""}.`
                 : "",
