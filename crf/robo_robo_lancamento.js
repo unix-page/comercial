@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Robô Lançador de Notas — Bluesoft
 // @namespace    https://erp.bluesoft.com.br/
-// @version      0.5.47
-// @description  CRF 0.5.47 — itens sem pedido por comprador no relatório, com conferência separada de vínculos incertos.
+// @version      0.5.49
+// @description  CRF 0.5.49 — confirmação de gravação das verificadas, motivo por NF e histórico de novas tentativas.
 // @author       Elias + ChatGPT
 // @match        https://erp.bluesoft.com.br/*
 // @run-at       document-start
@@ -11,7 +11,7 @@
 // @require      https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js
 // @grant        none
 // ==/UserScript==
-// Robo_Lancador/Bluesoft_Robo_Lancador_v0.5.47.user.js
+// Robo_Lancador/Bluesoft_Robo_Lancador_v0.5.49.user.js
 
 (function () {
   'use strict';
@@ -56,7 +56,7 @@
     distanciaInferior: 72,
   };
 
-  const VERSAO = '0.5.47';
+  const VERSAO = '0.5.49';
   const URL_CONSULTA = '/flex/operacao/consultaErrosImportacaoNfe/index.action';
   const URL_RECEBIMENTO = '/flex/comercial/recebimentoMercadorias/prosseguirComRecebimento.action';
   const URL_DIVERGENCIA_FINANCEIRA = '/flex/erp-app/areas/operacao/recebimento/divergencia-financeira/divergencia-financeira.index.jsp';
@@ -206,6 +206,7 @@
   const ESTADO_INICIAL = {
     versao: 1,
     fila: [],
+    verificadasMapeadas: [],
     indiceAtual: 0,
     executando: false,
     pausado: false,
@@ -712,6 +713,7 @@
       ...ESTADO_INICIAL,
       ...bruto,
       fila: Array.isArray(bruto.fila) ? bruto.fila : [],
+      verificadasMapeadas: Array.isArray(bruto.verificadasMapeadas) ? bruto.verificadasMapeadas : [],
       modoFila: bruto.modoFila === 'chaves_json' ? 'chaves_json' : 'grade',
       modoExecucao: bruto.modoExecucao === 'consulta' ? 'consulta' : 'lancar',
       tentativas: bruto.tentativas && typeof bruto.tentativas === 'object'
@@ -831,33 +833,184 @@
   // =====================================================
   // MEMÓRIA DE NOTAS VERIFICADAS
   // =====================================================
-  function lerNotasVerificadas() {
-    try {
-      const salvo = JSON.parse(localStorage.getItem(CHAVE_VERIFICADAS) || '[]');
-      if (!Array.isArray(salvo)) return new Set();
-      return new Set(salvo.map((nfKey) => somenteNumeros(nfKey)).filter(Boolean));
-    } catch {
-      return new Set();
-    }
+  // 0.5.49 — nfKey é a identidade da NF. Cada verificação vence sete dias
+  // depois da marcação. Leituras, remapeamentos e recargas não renovam o prazo.
+  const CHAVE_VERIFICADAS_DATAS = 'bs.roboLancadorNotas.verificadas.v2';
+  const PRAZO_VERIFICADAS = 7 * 24 * 60 * 60 * 1000;
+  let memoriaNf = null, textoMemoriaNf = '', bancoNf = null, avisoMemoria = '', proximoVencimento = Infinity;
+
+  function memoriaNfValida(m) {
+    return m?.v === 2 && Number.isSafeInteger(m.rev) && m.rev > 0 &&
+      m.datas && typeof m.datas === 'object' && !Array.isArray(m.datas) &&
+      Object.entries(m.datas).every(([nf, em]) => /^\d+$/.test(nf) && Number.isSafeInteger(em) && em > 0);
   }
 
-  function salvarNotasVerificadas(verificadas) {
-    const lista = [...verificadas]
-      .map((nfKey) => somenteNumeros(nfKey))
-      .filter(Boolean);
-    localStorage.setItem(CHAVE_VERIFICADAS, JSON.stringify([...new Set(lista)]));
-    atualizarPainel();
-    atualizarMarcacoesDaGrade();
+  function lerMemoriaNf() {
+    try {
+      const texto = localStorage.getItem(CHAVE_VERIFICADAS_DATAS);
+      if (memoriaNf && texto === textoMemoriaNf) return memoriaNf;
+      const m = JSON.parse(texto || 'null');
+      if (memoriaNfValida(m)) { memoriaNf = m; textoMemoriaNf = texto; }
+    } catch { /* usa a última leitura válida deste documento */ }
+    if (memoriaNf) return memoriaNf;
+    // Versão anterior sem data. Só importar uma vez, sem usar o relatório
+    // ou a fila para recriar verificações que o operador já excluiu.
+    const datas = {}, agora = Date.now();
+    try {
+      const legado = JSON.parse(localStorage.getItem(CHAVE_VERIFICADAS) || '[]');
+      if (Array.isArray(legado)) for (const k of legado) {
+        const nf = String(k ?? '').trim();
+        if (/^\d+$/.test(nf)) datas[nf] = agora;
+      }
+    } catch {}
+    return { v: 2, rev: 0, datas };
+  }
+
+  function lerNotasVerificadas() {
+    const ativas = new Set(), agora = Date.now();
+    for (const [nf, em] of Object.entries(lerMemoriaNf().datas)) {
+      if (em + PRAZO_VERIFICADAS > agora) ativas.add(nf);
+    }
+    return ativas;
+  }
+
+  function avisarMemoriaNf(erro) {
+    avisoMemoria = 'Cópia de segurança indisponível. Verificadas salvas só no armazenamento local.';
+    console.warn('[CRF] Cópia de verificadas indisponível', erro);
+  }
+
+  // A cópia fica na mesma origem do ERP, sem Firebase e sem novos @grants.
+  // Uma limpeza também recebe revisão, para uma cópia antiga não desfazê-la.
+  function copiarMemoriaNf(m) {
+    if (!bancoNf || !m.rev) return;
+    try {
+      const tx = bancoNf.transaction('memoria', 'readwrite');
+      const loja = tx.objectStore('memoria');
+      const leitura = loja.get('nf');
+      leitura.onsuccess = () => {
+        if (!memoriaNfValida(leitura.result) || leitura.result.rev < m.rev) loja.put(m, 'nf');
+      };
+      tx.onabort = () => avisarMemoriaNf(tx.error);
+    } catch (erro) { avisarMemoriaNf(erro); }
+  }
+
+  function gravarMemoriaNf(m) {
+    // O registro datado é a fonte de verdade. A lista v1 é só compatibilidade.
+    const texto = JSON.stringify(m);
+    localStorage.setItem(CHAVE_VERIFICADAS_DATAS, texto);
+    // Conferir no armazenamento, sem usar o cache da aba ou a lista legada.
+    if (localStorage.getItem(CHAVE_VERIFICADAS_DATAS) !== texto) {
+      throw new Error('A gravação das verificadas não foi confirmada pelo navegador.');
+    }
+    memoriaNf = m;
+    textoMemoriaNf = texto;
+    try {
+      const chaves = Object.keys(m.datas);
+      if (chaves.length) localStorage.setItem(CHAVE_VERIFICADAS, JSON.stringify(chaves));
+      else localStorage.removeItem(CHAVE_VERIFICADAS);
+    } catch (erro) { console.warn('[CRF] Lista legada de verificadas', erro); }
+    copiarMemoriaNf(m);
+    agendarValidadeNf(m);
+  }
+
+  function agendarValidadeNf(m) {
+    proximoVencimento = Infinity;
+    for (const em of Object.values(m.datas)) proximoVencimento = Math.min(proximoVencimento, em + PRAZO_VERIFICADAS);
+  }
+
+  // 0.5.49 — cada operação começa com a lista atual. Uma exclusão ou uma
+  // expiração não publica uma cópia da lista montada antes em outra janela.
+  function alterarVerificadas({ incluir = [], excluir = '', marcadaEm = 0, limpar = false } = {}) {
+    for (let tentativa = 0; tentativa < 2; tentativa++) {
+      const antes = lerMemoriaNf(), agora = Date.now();
+      const datas = limpar ? {} : Object.fromEntries(
+        Object.entries(antes.datas).filter(([, em]) => em + PRAZO_VERIFICADAS > agora));
+      if (excluir) {
+        if (!marcadaEm || datas[excluir] !== marcadaEm) return null;
+        delete datas[excluir];
+      }
+      for (const nf of incluir) if (/^\d+$/.test(nf) && !datas[nf]) datas[nf] = agora;
+      const nova = {v:2, rev:Math.max(agora, antes.rev + 1), datas};
+      const inicial = localStorage.getItem(CHAVE_VERIFICADAS_DATAS);
+      if (inicial !== null && inicial !== textoMemoriaNf) continue;
+      try {
+        gravarMemoriaNf(nova);
+        return nova;
+      } catch (erro) {
+        // Não repetir a operação se outra aba publicou uma revisão diferente.
+        if (tentativa || localStorage.getItem(CHAVE_VERIFICADAS_DATAS) !== inicial) throw erro;
+      }
+    }
+    throw new Error('A lista de verificadas mudou durante a atualização.');
   }
 
   function marcarNotaVerificada(nfKey) {
-    const chave = somenteNumeros(nfKey);
-    if (!chave) return false;
-    const verificadas = lerNotasVerificadas();
-    if (verificadas.has(chave)) return false;
-    verificadas.add(chave);
-    salvarNotasVerificadas(verificadas);
-    return true;
+    const nf = somenteNumeros(nfKey);
+    if (!nf) return 0;
+    try {
+      const m = alterarVerificadas({incluir:[nf]});
+      return m.datas[nf];
+    } catch (erro) {
+      console.warn('[CRF] Não confirmei a gravação da NF nas verificadas', nf, erro);
+      return 0;
+    }
+  }
+
+  function alterarVerificadasNoPainel(operacao) {
+    try {
+      return alterarVerificadas(operacao);
+    } catch (erro) {
+      console.warn('[CRF] Não foi possível atualizar as verificadas', erro);
+      alertaDoRobo('Não confirmei a alteração das verificadas. Confira o espaço disponível no navegador e tente novamente.');
+      return null;
+    }
+  }
+
+  function abrirCopiaNf() {
+    return new Promise((resolve, reject) => {
+      let encerrada = false;
+      const concluir = (erro, m) => {
+        if (encerrada) return;
+        encerrada = true;
+        clearTimeout(timer);
+        if (erro) reject(erro); else resolve(m);
+      };
+      const timer = setTimeout(() => concluir(new Error('Tempo esgotado ao abrir IndexedDB')), 2000);
+      try {
+        const req = indexedDB.open('CRF_Lancador_Verificadas', 1);
+        req.onupgradeneeded = () => req.result.createObjectStore('memoria');
+        req.onerror = () => concluir(req.error);
+        req.onblocked = () => concluir(new Error('IndexedDB bloqueado'));
+        req.onsuccess = () => {
+          if (encerrada) { req.result.close(); return; }
+          bancoNf = req.result;
+          bancoNf.onversionchange = () => { bancoNf?.close(); bancoNf = null; };
+          const ler = bancoNf.transaction('memoria').objectStore('memoria').get('nf');
+          ler.onsuccess = () => concluir(null, ler.result);
+          ler.onerror = () => concluir(ler.error);
+        };
+      } catch (erro) { concluir(erro); }
+    });
+  }
+
+  async function prepararMemoriaNf() {
+    let copia;
+    try { copia = await abrirCopiaNf(); } catch (erro) { avisarMemoriaNf(erro); }
+    // Reler depois do await. Uma exclusão feita noutra aba tem precedência.
+    const local = lerMemoriaNf();
+    const restaurar = memoriaNfValida(copia) && copia.rev > local.rev;
+    const m = restaurar ? copia : local;
+    const agora = Date.now();
+    const datas = Object.fromEntries(Object.entries(m.datas).filter(([, em]) => em + PRAZO_VERIFICADAS > agora));
+    // Se ambas as fontes estão indisponíveis, não criar uma limpeza fictícia.
+    if (!bancoNf && !m.rev && !Object.keys(datas).length) return;
+    if (!m.rev || Object.keys(datas).length !== Object.keys(m.datas).length) {
+      gravarMemoriaNf({ v: 2, rev: Math.max(agora, m.rev + 1), datas });
+    } else if (restaurar) gravarMemoriaNf(m);
+    else {
+      agendarValidadeNf(m);
+      if (!copia || m.rev > copia.rev) copiarMemoriaNf(m);
+    }
   }
 
   function chaveDeMemoriaJson(modo = 'lancar') {
@@ -938,6 +1091,65 @@
         Object.hasOwn(TIPOS_DIVERGENCIA, tipo) && !['itens', 'outros'].includes(tipo)));
   }
 
+  // O resultado da execução e a presença atual da marca são independentes.
+  // O diagnóstico nunca autoriza um lançamento nem recria marcações.
+  const RESULTADO_MEMORIA = Object.freeze({
+    gravada: 'Verificada por 7 dias',
+    excluida: 'Retirada pelo × para nova tentativa',
+    recuperada: 'Recuperada pelo relatório com confirmação',
+    falha_gravacao: 'Divergência confirmada, mas a gravação das verificadas falhou',
+    tecnica: 'Sem marca por falha técnica ou análise incompleta',
+    cancelada: 'Sem marca por cancelamento',
+    recebida: 'Recebimento já indicado na grade',
+    concluida: 'Conclusão registrada no contador OK',
+    adiada: 'Sem marca por adiamento técnico',
+    sem_confirmacao: 'Sem marca por falta de confirmação',
+    ignorada: 'Nota pulada sem nova verificação',
+    ja_verificada: 'Já estava nas verificadas',
+    sem_resultado: 'Sem divergência definitiva confirmada',
+    incompleta: 'Sem marca por pesquisa de pedidos incompleta',
+    manual: 'Aborto manual sem divergência confirmada',
+    sem_identidade: 'Sem identificação confirmada da NF',
+  });
+
+  function classificarMemoriaNf(estado, nota, status, motivo, opcoes, definitiva, gravadaEm) {
+    if (estado.modoExecucao === 'consulta') return '';
+    if (definitiva) return gravadaEm ? 'gravada' : 'falha_gravacao';
+    if (nota.ignoradaPorMemoria) return 'ja_verificada';
+    if (status === 'concluida') return 'concluida';
+    if (status === 'ignorada' && nota.statusRecebimentoJaExistente === 'Receber') return 'recebida';
+    if (opcoes.cancelamentoConfirmado) return 'cancelada';
+    if (status === 'adiada_tecnica') return 'adiada';
+    if (status === 'nao_confirmada') return 'sem_confirmacao';
+    if (opcoes.falhaTecnica || motivoTecnicoParaMemoria(motivo)) return 'tecnica';
+    if (status === 'ignorada') return 'ignorada';
+    if (!somenteNumeros(nota.nfKey)) return 'sem_identidade';
+    if (estado.tentativas[nota.nfKey + ':pesquisa_pedidos_incompleta'] &&
+        (tiposDivergenciaPorMotivo(motivo).includes('sem_pedido') ||
+        pendenciaDivergenciaDaNota(estado, nota)?.tipos?.includes('sem_pedido'))) return 'incompleta';
+    return opcoes.forcarAvancoManual ? 'manual' : 'sem_resultado';
+  }
+
+  function eventosVerificacao(estado, nota = null, resultado = '') {
+    const agora = Date.now();
+    const eventos = (Array.isArray(estado.eventosVerificacao) ? estado.eventosVerificacao : [])
+      .filter(x => x && RESULTADO_MEMORIA[x.resultado] && x.em + PRAZO_VERIFICADAS > agora);
+    if (nota && resultado) eventos.push({em:agora, nfKey:somenteNumeros(nota.nfKey),
+      nota:normalizarTexto(nota.nota || '').slice(0,32), resultado});
+    return eventos.slice(-40);
+  }
+
+  function textoVerificacao(nota, em) {
+    if (em) return 'Verificada em ' + new Date(em).toLocaleString('pt-BR') +
+      ' · válida até ' + new Date(em + PRAZO_VERIFICADAS).toLocaleString('pt-BR');
+    if (nota.verificadaNoMapeamento || nota.status === 'verificada' || nota.ignoradaPorMemoria) {
+      return nota.verificadaEm && nota.verificadaEm + PRAZO_VERIFICADAS <= Date.now()
+        ? 'A marca de 7 dias venceu' : 'Sem marca ativa. Confira a lista ao mapear.';
+    }
+    return RESULTADO_MEMORIA[nota.motivoVerificacao] || (nota.verificadaNoMapeamento === false
+      ? 'Sem marca na última tentativa' : '');
+  }
+
   function candidatosRecuperarVerificadas(estado, registros, chavesGrade, verificadas, desde) {
     const filaPorNf = new Map(estado.fila.map(n => [somenteNumeros(n.nfKey), n]));
     return Object.entries(registros).flatMap(([key, r]) => {
@@ -952,7 +1164,9 @@
       if (atual?.status === 'adiada_tecnica' ||
           (atual?.finalizadaEm && Date.parse(atual.finalizadaEm) >= fim &&
             (['nao_confirmada', 'ignorada'].includes(atual.status) ||
-              atual.verificadaNoMapeamento === false || motivoTecnicoParaMemoria(atual.detalheStatus)))) return [];
+              (atual.verificadaNoMapeamento === false &&
+                !(atual.motivoVerificacao === 'falha_gravacao' && atual.finalizadaEm === r.finalizadaEm && r.verificacaoDefinitiva === true)) ||
+              motivoTecnicoParaMemoria(atual.detalheStatus)))) return [];
       return [r];
     });
   }
@@ -987,11 +1201,22 @@
     const finais = candidatosRecuperarVerificadas(atual, lerRelatorioDivergencias(), chaves, verificadas, desde);
     // Só recuperar o que estava na prévia confirmada pelo usuário.
     const aprovados = new Map(candidatos.map(r => [r.nfKey, r.finalizadaEm]));
-    let adicionadas = 0;
-    for (const r of finais) if (aprovados.get(r.nfKey) === r.finalizadaEm) {
-      verificadas.add(r.nfKey); adicionadas++;
+    const incluir = finais.filter(r => aprovados.get(r.nfKey) === r.finalizadaEm).map(r => r.nfKey);
+    const adicionadas = incluir.length;
+    if (adicionadas) {
+      if (!alterarVerificadasNoPainel({incluir})) return;
+      const porNf = new Map(finais.map(r => [r.nfKey, r.numero]));
+      const recuperadas = new Set(incluir);
+      alterarEstado(e => ({...e,
+        fila:e.fila.map(n => n.motivoVerificacao === 'falha_gravacao' && recuperadas.has(n.nfKey)
+          ? {...n, avisoVerificacaoEncerrado:true} : n),
+        eventosVerificacao: [...eventosVerificacao(e),
+        ...incluir.slice(-40).map(nfKey => ({em:Date.now(), nfKey, nota:normalizarTexto(porNf.get(nfKey)).slice(0,32),
+          resultado:'recuperada'}))].slice(-40)}));
+      sincronizarMapeadas();
+      atualizarPainel();
+      atualizarMarcacoesDaGrade();
     }
-    if (adicionadas) salvarNotasVerificadas(verificadas);
     registrar(`${adicionadas} divergência(s) recuperada(s) na memória de verificadas. Remapeie a grade.`, 'info');
     alertaDoRobo(`${adicionadas} NF(s) recuperada(s). Clique em Mapear antes de iniciar a fila.`);
   }
@@ -999,7 +1224,7 @@
   function limparNotasVerificadas() {
     const estado = lerEstado();
     if (estado.executando && estado.indiceAtual < estado.fila.length) {
-      alertaDoRobo('Pause ou termine a fila atual antes de limpar as notas verificadas.');
+      alertaDoRobo('Termine a fila atual antes de limpar as notas verificadas.');
       return;
     }
 
@@ -1014,7 +1239,10 @@
     );
     if (!confirmou) return;
 
-    localStorage.removeItem(CHAVE_VERIFICADAS);
+    if (!alterarVerificadasNoPainel({limpar:true})) return;
+    alterarEstado(e => ({...e, eventosVerificacao:[], fila:e.fila.map(n => n.motivoVerificacao === 'falha_gravacao'
+      ? {...n, avisoVerificacaoEncerrado:true} : n)}));
+    sincronizarMapeadas();
     localStorage.removeItem(CHAVE_JSON_CONSULTADAS);
     localStorage.removeItem(CHAVE_JSON_LANCADAS);
     atualizarPainel();
@@ -2041,6 +2269,126 @@
     };
   }
 
+  // As verificadas do mapeamento aparecem na lista, fora da fila executável.
+  // A ordem da grade é mantida quando uma delas volta a ser pendente.
+  function porOrdemDaGrade(a, b) {
+    return (a.ordemMapa ?? Number.MAX_SAFE_INTEGER) - (b.ordemMapa ?? Number.MAX_SAFE_INTEGER);
+  }
+
+  function distribuirMapeadas(notas, verificadas) {
+    const fila = [], verificadasMapeadas = [];
+    for (const nota of notas) {
+      if (verificadas.has(somenteNumeros(nota.nfKey))) {
+        verificadasMapeadas.push({ ...nota, status: 'verificada', detalheStatus: 'Fora do lançamento automático.' });
+      } else fila.push({ ...nota, status: 'pendente', detalheStatus: '' });
+    }
+    return { fila, verificadasMapeadas };
+  }
+
+  function resumoMapeadas(pendentes, verificadas) {
+    const p = pendentes === 1 ? '1 pendente' : pendentes + ' pendentes';
+    const v = verificadas === 1 ? '1 verificada' : verificadas + ' verificadas';
+    return p + ' · ' + v + ' na lista' + (verificadas ? '. Use × para tentar de novo.' : '.');
+  }
+
+  function sincronizarMapeadas(repetir = '') {
+    const e = lerEstado();
+    if (paginaAtual() !== 'consulta' || e.executando || e.modoFila !== 'grade') return e;
+    if (!['fila_mapeada', 'sem_notas_elegiveis', 'fila_concluida'].includes(e.etapa)) return e;
+    const verificadas = lerNotasVerificadas();
+    const finalizadas = e.fila.slice(0, e.indiceAtual);
+    const aguardando = e.fila.slice(e.indiceAtual);
+    // Não rearmar operações em curso, aprovações, recebimentos ou pausas.
+    if (aguardando.some(n => n.status !== 'pendente')) return e;
+    const novas = [...aguardando, ...e.verificadasMapeadas];
+    if (repetir) {
+      const pos = finalizadas.findIndex(n => n.nfKey === repetir &&
+        (n.status === 'abortada' || (n.status === 'ignorada' && n.ignoradaPorMemoria)));
+      if (pos !== -1) {
+        const [antiga] = finalizadas.splice(pos, 1);
+        const { nfKey, nota, comprador, linhaId, remetente, cnpj, loja, valor, ordemMapa } = antiga;
+        novas.push({ nfKey, nota, comprador, linhaId, remetente, cnpj, loja, valor, ordemMapa });
+      }
+    }
+    const separado = distribuirMapeadas(novas.sort(porOrdemDaGrade), verificadas);
+    if (!repetir && separado.fila.length === aguardando.length &&
+        separado.fila.every((n,i) => n.nfKey === aguardando[i].nfKey)) return e;
+    const fila = [...finalizadas, ...separado.fila];
+    const pendentes = separado.fila.length;
+    const restaurar = repetir && finalizadas.length !== e.indiceAtual;
+    const base = restaurar ? { ...ESTADO_INICIAL, historico: e.historico } : e;
+    const retirada = repetir && novas.find(n => n.nfKey === repetir);
+    return salvarEstado({ ...base, fila, indiceAtual: finalizadas.length,
+      eventosVerificacao: eventosVerificacao(e, retirada || null, 'excluida'),
+      verificadasMapeadas: separado.verificadasMapeadas,
+      etapa: pendentes ? 'fila_mapeada' : finalizadas.length ? 'fila_concluida' : 'sem_notas_elegiveis',
+      mensagem: resumoMapeadas(pendentes, separado.verificadasMapeadas.length) });
+  }
+
+  function retirarUmaVerificada(botao) {
+    if (paginaAtual() !== 'consulta') return;
+    const e = lerEstado(), nf = botao.dataset.rlnRetentar;
+    if (e.executando || e.modoFila !== 'grade' || !/^\d+$/.test(nf)) return;
+    const nota = [...e.verificadasMapeadas, ...e.fila].find(n => n.nfKey === nf);
+    const m = lerMemoriaNf();
+    // Não apagar uma marcação mais recente feita por outra aba.
+    if (!nota || (!['verificada','pendente','abortada'].includes(nota.status) && !nota.ignoradaPorMemoria) ||
+        !m.datas[nf] || String(m.datas[nf]) !== botao.dataset.marcadaEm) {
+      atualizarPainel();
+      return;
+    }
+    if (!alterarVerificadasNoPainel({excluir:nf, marcadaEm:m.datas[nf]})) {
+      sincronizarMapeadas();
+      atualizarPainel();
+      return;
+    }
+    const nova = sincronizarMapeadas(nf);
+    if (!nova.fila.slice(nova.indiceAtual).some(n => n.nfKey === nf && n.status === 'pendente')) {
+      registrar('NF ' + (nota.nota || nf) + ' removida das verificadas. Remapeie para atualizar a fila.', 'aviso');
+      return;
+    }
+    registrar('NF ' + (nota.nota || nf) + ' removida das verificadas. Pendente para uma nova tentativa.', 'info');
+  }
+
+  function htmlListaDoLancador(estado) {
+    const grade = estado.modoFila === 'grade';
+    const datas = grade ? lerMemoriaNf().datas : {};
+    const agora = Date.now(), atual = notaAtual(estado);
+    const notas = grade ? [...estado.fila, ...estado.verificadasMapeadas].sort(porOrdemDaGrade) : estado.fila;
+    return notas.map((nota, i) => {
+      const em = datas[nota.nfKey];
+      const marcada = em && em + PRAZO_VERIFICADAS > agora;
+      const verificada = grade && marcada &&
+        (['verificada','pendente','abortada'].includes(nota.status) || nota.ignoradaPorMemoria);
+      const classe = verificada ? 'verificada' : nota.status;
+      const atualClasse = nota === atual && !verificada ? ' atual' : '';
+      const resultado = nota.motivoVerificacao;
+      const rotulo = verificada ? (nota.status === 'abortada' ? 'abortada · verificada' : 'verificada')
+        : nota.status === 'verificada' ? 'sem marca ativa'
+        : grade && nota.status === 'abortada' ? (resultado === 'falha_gravacao' ? 'falha ao gravar'
+          : resultado === 'tecnica' ? 'falha técnica'
+          : resultado === 'cancelada' ? 'cancelada'
+          : resultado === 'incompleta' ? 'busca incompleta'
+          : 'abortada · sem marca')
+        : nota.status.replaceAll('_', ' ');
+      const numero = escaparHtml(nota.nota || nota.nfKey);
+      const dica = grade ? textoVerificacao(nota, marcada ? em : 0) : '';
+      let acao = '';
+      if (verificada && marcada && paginaAtual() === 'consulta') {
+        const titulo = estado.executando ? 'Aguarde o fim da fila para liberar uma nova tentativa.'
+          : 'Retirar só a NF ' + numero + ' das verificadas e deixá-la pendente';
+        acao = '<button type="button" class="rln-retentar" data-rln-retentar="' + escaparHtml(nota.nfKey)
+          + '" data-marcada-em="' + em + '" title="' + titulo + '" aria-label="' + titulo + '"'
+          + (estado.executando ? ' disabled' : '') + '>×</button>';
+      }
+      return '<div class="rln-item ' + escaparHtml(classe) + atualClasse + '">'
+        + '<b>' + (i+1) + '. ' + numero + '</b>'
+        + '<span>' + escaparHtml(nota.comprador || nota.fornecedorOrigem || nota.chaveAcesso || '') + '</span>'
+        + '<small' + (dica ? ' title="' + escaparHtml(dica) + '"' : '') + '>'
+        + escaparHtml(rotulo) + acao + '</small></div>';
+    }).join('') || '<div class="rln-vazio">Nenhuma nota mapeada.</div>';
+  }
+
   function mapearFila() {
     if (paginaAtual() !== 'consulta') {
       alertaDoRobo('O mapeamento deve ser feito na tela principal da consulta de NF-e.');
@@ -2056,14 +2404,13 @@
     if (!catalogoAtivoCrf()) { alertaDoRobo('Catálogo CRF indisponível ou vencido. Atualize S no Compradores v2.9.0 antes de mapear.'); return; }
     const resumo = obterResumoDaGrade();
     const verificadas = lerNotasVerificadas();
-    const notasNovas = resumo.notas.filter((nota) => !verificadas.has(somenteNumeros(nota.nfKey)));
-    const jaVerificadasIgnoradas = resumo.notas.length - notasNovas.length;
-    const fila = notasNovas.filter(nota => compradorEstaSelecionado(nota.comprador));
-    const foraDaSelecao = notasNovas.length - fila.length;
+    const selecionadas = resumo.notas.filter(n => compradorEstaSelecionado(n.comprador))
+      .map((n, ordemMapa) => ({ ...n, ordemMapa }));
+    const { fila, verificadasMapeadas } = distribuirMapeadas(selecionadas, verificadas);
+    const foraDaSelecao = resumo.notas.length - selecionadas.length;
 
     const detalhes = [
-      `${fila.length} nota(s) nova(s) mapeada(s)`,
-      jaVerificadasIgnoradas ? `${jaVerificadasIgnoradas} já verificada(s) ignorada(s)` : '',
+      resumoMapeadas(fila.length, verificadasMapeadas.length),
       foraDaSelecao ? `${foraDaSelecao} fora da seleção ou exclusivamente de compradores ignorados` : '',
       resumo.canceladas ? `${resumo.canceladas} cancelada(s) ignorada(s)` : '',
       resumo.semComprador ? `${resumo.semComprador} sem comprador ignorada(s)` : '',
@@ -2072,14 +2419,15 @@
 
     salvarEstado({
       ...ESTADO_INICIAL,
-      fila,
+      fila, verificadasMapeadas,
+      eventosVerificacao: eventosVerificacao(estadoAtual),
       modoFila: 'grade',
       etapa: fila.length ? 'fila_mapeada' : 'sem_notas_elegiveis',
       mensagem: detalhes || 'Nenhuma nota com comprador foi encontrada.',
     });
     registrar(detalhes || 'Nenhuma nota com comprador foi encontrada.', fila.length ? 'sucesso' : 'aviso');
 
-    if (!fila.length && resumo.aguardandoComprador) {
+    if (!selecionadas.length && resumo.aguardandoComprador) {
       alertaDoRobo(
         'A extensão dos compradores ainda não terminou. Aguarde os nomes aparecerem na última coluna e clique em “Mapear” novamente.',
       );
@@ -2527,8 +2875,7 @@
     const mensagem = `NF ${numero} ja esta com status Receber na consulta da Bluesoft. `
       + 'Lancamento dispensado; seguindo para a proxima nota.';
 
-    // Captura o nfKey da linha antes de finalizar: isso alimenta tambem a
-    // memoria de Verificadas e a memoria JSON (44 digitos) sem abrir a NF.
+    // O recebimento já confirmado conta no modo JSON. Não é uma divergência da NF.
     const atualizado = atualizarNotaAtual((item) => ({
       ...item,
       nfKey,
@@ -3636,12 +3983,13 @@
       const nfKey = nfKeyDaLinha(linha);
       const item = mapa.get(nfKey);
       let classeDesejada = '';
-      if (item?.nota.status === 'concluida') classeDesejada = 'rln-concluida';
+      if (verificadas.has(somenteNumeros(nfKey)) && (!item || ['pendente','abortada'].includes(item.nota.status) || item.nota.ignoradaPorMemoria)) classeDesejada = 'rln-verificada';
+      else if (item?.nota.status === 'concluida') classeDesejada = 'rln-concluida';
       else if (item?.nota.status === 'abortada') classeDesejada = 'rln-abortada';
       else if (['ignorada', 'adiada_tecnica'].includes(item?.nota.status)) classeDesejada = 'rln-ignorada';
       else if (item?.indice === estado.indiceAtual) classeDesejada = 'rln-atual';
       else if (item) classeDesejada = 'rln-mapeada';
-      else if (verificadas.has(somenteNumeros(nfKey))) classeDesejada = 'rln-verificada';
+
 
       const classeAtual = classesControle.find((classe) => linha.classList.contains(classe)) || '';
       if (classeAtual === classeDesejada) continue;
@@ -3687,13 +4035,15 @@
     // A mesma evidência definitiva recém-gravada no relatório alimenta a
     // memória NF. Não usar registros antigos, recebimentos, cancelamentos ou
     // resultados técnicos; a memória de chaves JSON continua independente.
-    const verificadaNoMapeamento = estadoAntes.modoExecucao !== 'consulta' &&
+    const definitiva = estadoAntes.modoExecucao !== 'consulta' &&
       status === 'abortada' && registro?.nfKey === somenteNumeros(atual.nfKey) &&
       registro.finalizadaEm === finalizadaEm && registro.verificacaoDefinitiva === true &&
       abortoComResultadoDefinitivo(registro, motivo, opcoes);
+    const verificadaEm = definitiva ? marcarNotaVerificada(atual.nfKey) : 0;
+    const verificadaNoMapeamento = Boolean(verificadaEm);
+    const motivoVerificacao = classificarMemoriaNf(estadoAntes, atual, status, motivo, opcoes, definitiva, verificadaEm);
     if (verificadaNoMapeamento) {
-      marcarNotaVerificada(atual.nfKey);
-      console.info(`[RLN] NF ${atual.nfKey}: divergência definitiva gravada nas verificadas.`, registro.tipos);
+      console.info(`[RLN] NF ${atual.nfKey} confirmada nas verificadas.`, registro.tipos);
     }
     if (recebimentoComprovado && opcoes.marcarVerificada !== false &&
         estadoAntes.modoFila === 'chaves_json' && estadoAntes.modoExecucao === 'lancar') {
@@ -3707,7 +4057,7 @@
           status,
           detalheStatus: normalizarTexto(motivo),
           finalizadaEm,
-          verificadaNoMapeamento,
+          verificadaNoMapeamento, verificadaEm, motivoVerificacao,
         }
         : nota
     ));
@@ -3717,6 +4067,7 @@
     salvarEstado({
       ...estadoAntes,
       fila,
+      eventosVerificacao: eventosVerificacao(estadoAntes, atual, motivoVerificacao),
       indiceAtual: proximoIndice,
       nfKeyAtual: '',
       aberturaSolicitadaEm: 0,
@@ -3748,7 +4099,9 @@
     const tipoRegistro = status === 'concluida'
       ? 'sucesso'
       : (['ignorada', 'adiada_tecnica'].includes(status) ? 'aviso' : 'erro');
-    registrar(`${atual.nota || atual.nfKey}: ${motivo}`, tipoRegistro);
+    const memoria = estadoAntes.modoFila === 'grade' && motivoVerificacao
+      ? RESULTADO_MEMORIA[motivoVerificacao] + ' · ' : '';
+    registrar(`${atual.nota || atual.nfKey} — ${memoria}${motivo}`, tipoRegistro);
     return { terminou, nota: atual };
   }
 
@@ -4212,6 +4565,14 @@
     // e o caso de outro operador ter mudado o status enquanto a NF aguardava.
     if (linha && pularNotaSeJaReceberNaConsulta(linha)) return;
 
+    // Uma segunda aba pode ter registrado esta NF depois de Mapear.
+    // Revalidar antes de qualquer abertura, mantendo todas as travas nativas.
+    if (estado.modoFila === 'grade' && lerNotasVerificadas().has(somenteNumeros(nota.nfKey))) {
+      atualizarNotaAtual(item => ({ ...item, ignoradaPorMemoria: true }));
+      finalizarNotaAtual('ignorada', 'NF já verificada. Nenhum lançamento aberto.', { marcarVerificada: false });
+      return;
+    }
+
     const icone = linha ? iconeNotaDaLinha(linha) : null;
     if (!linha || !icone) {
       // A NF desapareceu da consulta antes de abrir: não vamos repetir/aguardar.
@@ -4289,8 +4650,8 @@
       return;
     }
 
-    let estado = lerEstado();
-    if (!estado.fila.length) {
+    let estado = sincronizarMapeadas();
+    if (!estado.fila.length && !estado.verificadasMapeadas.length) {
       mapearFila();
       estado = lerEstado();
     }
@@ -7273,6 +7634,15 @@
     monitorOcupado = true;
     try {
       const pagina = paginaAtual();
+      if (pagina === 'consulta' && Date.now() >= proximoVencimento) {
+        try { alterarVerificadas(); }
+        catch (erro) {
+          proximoVencimento = Date.now() + 60000;
+          avisoMemoria = 'Não foi possível atualizar as datas das verificadas. As vencidas continuam fora da contagem.';
+          console.warn('[CRF] Falha ao remover verificações vencidas', erro);
+        }
+        sincronizarMapeadas();
+      }
 
       if (pagina === 'consulta') {
         monitorarConsulta();
@@ -7462,9 +7832,15 @@
         (nota) => nota.status === 'erro_consulta'
       ).length;
     const semConfirmacao = estado.fila.filter((nota) => nota.status === 'nao_confirmada').length;
-    const totalVerificadas = totalMemoriasVerificadas();
-    const totalVerificadasNf = lerNotasVerificadas().size;
-    const totalMemoriaJson = totalVerificadas - totalVerificadasNf;
+    const nfsMarcadas = lerNotasVerificadas();
+    const totalVerificadasNf = nfsMarcadas.size;
+    const falhasDeGravacao = estado.fila.filter(n => n.motivoVerificacao === 'falha_gravacao' && !nfsMarcadas.has(n.nfKey)
+      && Date.parse(n.finalizadaEm) + PRAZO_VERIFICADAS > Date.now() && !n.avisoVerificacaoEncerrado);
+    const avisoGravacao = falhasDeGravacao.length ? 'Falha ao gravar nas verificadas. Confira a NF ' +
+      (falhasDeGravacao[0].nota || falhasDeGravacao[0].nfKey) + (falhasDeGravacao.length > 1 ? ' e mais ' + (falhasDeGravacao.length - 1) : '') +
+      '. Ao terminar, use Recuperar verificadas no relatório.' : '';
+    const totalMemoriaJson = lerChavesJsonVerificadas('consulta').size + lerChavesJsonVerificadas('lancar').size;
+    const totalVerificadas = totalVerificadasNf + totalMemoriaJson;
     const status = statusVisual(estado);
     const definirTexto = (seletor, valor) => {
       const elemento = painel.querySelector(seletor);
@@ -7475,20 +7851,24 @@
 
     definirTexto('[data-rln="status"]', status.texto);
     painel.querySelector('[data-rln="status"]').className = `rln-status ${status.classe}`;
-    definirTexto('[data-rln="etapa"]', estado.etapa.replaceAll('_', ' '));
+    definirTexto('[data-rln="etapa"]', estado.etapa === 'sem_notas_elegiveis'
+      ? (estado.verificadasMapeadas.length ? 'já verificadas' : 'sem notas elegíveis') : estado.etapa.replaceAll('_', ' '));
     definirTexto('[data-rln="contador"]', `${feitas}/${estado.fila.length}`);
     definirTexto('[data-rln="nota"]', atual
       ? `${atual.nota || numeroNfDaChaveAcesso(atual.chaveAcesso) || `nfKey ${atual.nfKey}`}`
         + ` · ${atual.comprador || atual.fornecedorOrigem || 'aguardando pesquisa'}`
       : 'Nenhuma nota pendente');
     definirTexto('[data-rln="mensagem"]', estado.mensagem);
+    definirTexto('[data-rln="aviso-memoria"]', [avisoGravacao, avisoMemoria].filter(Boolean).join(' '));
     definirTexto(
       '[data-rln="resumo"]',
       estado.modoExecucao === 'consulta'
         ? `Consultadas ${consultadas} · Não encontradas ${naoEncontradas} · Erros ${errosConsulta} · Verificadas ${totalVerificadas}`
-        : `OK ${concluidas} · Puladas ${ignoradas + adiadasTecnicas} (téc. ${adiadasTecnicas}) · Abortadas ${abortadas} · Sem confirmação ${semConfirmacao} · Verificadas NF ${totalVerificadasNf} · JSON ${totalMemoriaJson}`
+        : `OK ${concluidas} · Puladas ${ignoradas + adiadasTecnicas} (téc. ${adiadasTecnicas}) · Abortadas ${abortadas} · Sem confirmação ${semConfirmacao} · Verificadas NF ${totalVerificadasNf} (7 dias) · JSON ${totalMemoriaJson}`
     );
 
+    const resumoMemoria = painel.querySelector('[data-rln="resumo"]');
+    if (resumoMemoria) resumoMemoria.title = 'Verificadas NF conta as divergências definitivas dos últimos 7 dias. OK, falhas técnicas e notas puladas ficam em contadores separados. Use × para repetir uma única nota.';
     const botaoPausa = painel.querySelector('[data-rln="pausar"]');
     const textoPausa = estado.pausado ? 'Retomar' : 'Pausar';
     if (botaoPausa.textContent !== textoPausa) botaoPausa.textContent = textoPausa;
@@ -7534,7 +7914,7 @@
       botaoLimparVerificadas.disabled = totalVerificadas === 0
         || (estado.executando && estado.indiceAtual < estado.fila.length);
       botaoLimparVerificadas.title = totalVerificadas
-        ? `${totalVerificadas} registros de memória (NF/JSON lançamento/JSON consulta), não necessariamente recebimentos`
+        ? `Limpar ${totalVerificadas} marcações (NF e JSON). Para repetir uma única NF, use o × na lista.`
         : 'Nenhuma nota verificada gravada';
     }
     painel.querySelector('[data-rln="abortar"]').disabled = !atual;
@@ -7548,14 +7928,7 @@
     pularTecnica.disabled = !ajustes.autoAbortar;
     pularTecnica.title = ajustes.autoAbortar ? 'Adiar falhas técnicas reconhecidas sem registrar divergência; pausas de segurança permanecem.' : 'AutoAbortar desligado: nenhum adiamento técnico automático.';
     const lista = painel.querySelector('[data-rln="lista"]');
-    const htmlLista = estado.fila.map((nota, indice) => {
-      const atualClasse = indice === estado.indiceAtual ? ' atual' : '';
-      return `<div class="rln-item ${escaparHtml(nota.status)}${atualClasse}">`
-        + `<b>${indice + 1}. ${escaparHtml(nota.nota || nota.nfKey)}</b>`
-        + `<span>${escaparHtml(nota.comprador || nota.fornecedorOrigem || nota.chaveAcesso || '')}</span>`
-        + `<small>${escaparHtml(nota.status.replaceAll('_', ' '))}</small>`
-        + '</div>';
-    }).join('') || '<div class="rln-vazio">Nenhuma nota mapeada.</div>';
+    const htmlLista = htmlListaDoLancador(estado);
     if (lista.dataset.rlnAssinatura !== htmlLista) { lista.innerHTML = htmlLista; lista.dataset.rlnAssinatura = htmlLista; }
 
     atualizarFiltrosERelatorio();
@@ -7572,20 +7945,31 @@
   // Só copia após clique do operador; não transmite informação alguma.
   async function copiarDiagnosticoDaFila() {
     const estado = lerEstado();
+    const datas = lerMemoriaNf().datas, agora = Date.now();
     const linhas = [
       `Robô ${VERSAO} | ${new Date().toISOString()}`,
       `Modo=${estado.modoFila}/${estado.modoExecucao} | etapa=${estado.etapa}`,
-      `indice=${estado.indiceAtual + 1}/${estado.fila.length} | pausado=${estado.pausado} | executando=${estado.executando}`,
+      `indice=${Math.min(estado.indiceAtual + 1,estado.fila.length)}/${estado.fila.length} | pausado=${estado.pausado} | executando=${estado.executando}`,
       `AutoAbortar=${lerAjustes().autoAbortar} | Pular f. téc. (salvo)=${lerAjustes().pularFalhasPesquisaPedidos} | Pular efetivo=${podeAdiarFalhaTecnicaPedidos()}`,
       `Pagina=${paginaAtual()} | Controlador atual=${estado.controladorId === ABA_ID} | Popup rastreado=${!!janelaNota} | Etapa adiável=${etapaTecnicaAdiavel(estado.etapa)}`,
       `Mensagem atual: ${estado.mensagem || ''}`,
+      `Verificadas NF ativas=${lerNotasVerificadas().size} | ${avisoMemoria || 'sem aviso de armazenamento'}`,
       'RESULTADOS DA FILA:',
     ];
     estado.fila.forEach((nota, indice) => {
       if (['abortada', 'nao_confirmada', 'ignorada', 'adiada_tecnica', 'concluida'].includes(nota.status)) {
-        linhas.push(`${indice + 1}. nfKey=${somenteNumeros(nota.nfKey) || 'não definido'} | ${nota.status} | ${nota.detalheStatus || ''}`);
+        const nf = somenteNumeros(nota.nfKey);
+        const em = datas[nf] && datas[nf] + PRAZO_VERIFICADAS > agora ? datas[nf] : 0;
+        const decisao = RESULTADO_MEMORIA[nota.motivoVerificacao] || (nota.verificadaNoMapeamento ? 'Marcada na finalização' : 'Sem marca na finalização');
+        linhas.push(`${indice + 1}. NF ${nota.nota || '—'} | nfKey=${nf || 'não definido'} | ${nota.status} | ${decisao} | ${em ? textoVerificacao(nota, em) : 'Sem marca ativa'} | ${nota.detalheStatus || ''}`);
       }
     });
+    const eventos = eventosVerificacao(estado);
+    if (eventos.length) {
+      linhas.push('ÚLTIMAS VERIFICAÇÕES DA FILA');
+      for (const ev of eventos) linhas.push(new Date(ev.em).toLocaleString('pt-BR') + ' | NF ' + (ev.nota || '—') +
+        ' | nfKey=' + ev.nfKey + ' | ' + RESULTADO_MEMORIA[ev.resultado]);
+    }
     linhas.push('HISTÓRICO RECENTE:');
     estado.historico.slice(-20).forEach(item => linhas.push(`${item.hora} [${item.tipo}] ${item.etapa}: ${item.mensagem}`));
     const diagnostico = linhas.join('\n')
@@ -7706,6 +8090,7 @@
           </div>
         </details>
         <div class="rln-resumo" data-rln="resumo">OK 0 · Abortadas 0</div>
+        <div data-rln="aviso-memoria" role="status" style="color:#92400e;font-size:10px"></div>
         <div class="rln-lista" data-rln="lista"></div>
         <details>
           <summary>Atividade recente</summary>
@@ -7891,6 +8276,11 @@
       #rln-painel .rln-item.concluida { background: #f0fdf4; }
       #rln-painel .rln-item.abortada, #rln-painel .rln-item.nao_confirmada { background: #fff1f2; }
       #rln-painel .rln-item.ignorada { background: #f8fafc; }
+      #rln-painel .rln-item.verificada { background: #f1f5f9; box-shadow: inset 3px 0 #64748b; grid-template-columns:minmax(0,1fr) auto; }
+      #rln-painel .rln-item.verificada small { display:flex; gap:6px; align-items:center; color:#334155; font-size:10px; font-weight:600; }
+      #rln-painel button.rln-retentar { display:grid; place-items:center; padding:0; width:23px; height:23px; font:700 17px/1 Arial,sans-serif; border:1px solid #fca5a5; border-radius:6px; background:#fff; color:#b91c1c; }
+      #rln-painel button.rln-retentar:hover:not(:disabled) { background:#fee2e2; border-color:#dc2626; }
+      #rln-painel button.rln-retentar:focus-visible { outline:2px solid #2563eb; outline-offset:1px; }
       #rln-painel .rln-item.adiada_tecnica { background: #fff7ed; }
       #rln-painel .rln-vazio { padding: 7px; color: #64748b; font-size: 9px; }
       #rln-painel details { margin-top: 7px; }
@@ -7964,6 +8354,10 @@
     });
     raiz.querySelector('[data-rln="relatorio-copiar"]').addEventListener('click', copiarRelatorioWhatsApp);
     raiz.querySelector('[data-rln="relatorio-limpar"]').addEventListener('click', limparRelatorioDivergencias);
+    raiz.querySelector('[data-rln="lista"]').addEventListener('click', evento => {
+      const botao = evento.target.closest('button[data-rln-retentar]');
+      if (botao && !botao.disabled) retirarUmaVerificada(botao);
+    });
     raiz.querySelector('[data-rln="mapear"]').addEventListener('click', mapearFila);
 
     raiz.querySelector('[data-rln="modo-json"]').addEventListener('change', (evento) => {
@@ -8054,17 +8448,25 @@
     });
   }
 
-  function iniciarRobo() {
+  async function iniciarRobo() {
     // Use Ctrl + F e procure por: INICIAR SOMENTE NA CONSULTA OU JANELA
     if (!deveExecutarRoboNestaPagina()) return;
 
     instalarInterceptadorDeAlertas();
     memorizarIdentidadeConfirmadaDestaPagina();
+    if (paginaAtual() === 'consulta' || ehJanelaDoFluxo()) {
+      try { await prepararMemoriaNf(); }
+      catch (erro) {
+        console.warn('[CRF] Falha na memória das NFs verificadas', erro);
+        avisoMemoria = 'Falha ao salvar as verificadas. Confira o espaço disponível no navegador.';
+      }
+    }
     migrarVerificadasDaFilaAtual();
     migrarChavesJsonDaFilaAnterior();
     migrarRelatorioDivergenciasLegado();
     normalizarMensagemDePausaLegada();
     reassumirControleAposRecarregar();
+    sincronizarMapeadas();
     montarPainel();
 
     // STATUS MANUAL FIREBASE
@@ -8080,7 +8482,13 @@
     }
 
     window.addEventListener('storage', (evento) => {
-      if ([CHAVE_ESTADO, CHAVE_AJUSTES, CHAVE_VERIFICADAS, CHAVE_JSON_CONSULTADAS, CHAVE_JSON_LANCADAS,
+      if (evento.key === CHAVE_VERIFICADAS_DATAS && paginaAtual() === 'consulta') {
+        const m = lerMemoriaNf();
+        agendarValidadeNf(m);
+        copiarMemoriaNf(m);
+        sincronizarMapeadas();
+      }
+      if ([CHAVE_ESTADO, CHAVE_AJUSTES, CHAVE_VERIFICADAS_DATAS, CHAVE_VERIFICADAS, CHAVE_JSON_CONSULTADAS, CHAVE_JSON_LANCADAS,
         CHAVE_CATALOGO_COMPRADORES, CHAVE_SELECAO_COMPRADORES, CHAVE_IGNORADOS_COMPRADORES, CHAVE_SETORES_CRF, CHAVE_RELATORIO_DIVERGENCIAS].includes(evento.key)) {
         atualizarPainel();
         atualizarMarcacoesDaGrade();
