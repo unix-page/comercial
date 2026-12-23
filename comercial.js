@@ -10,7 +10,7 @@
 
   if (window.__COMERCIAL_APP_RUNNING__ || document.getElementById(ID)) return;
 
-  // O loader verifica a existência deste elemento. Ele contém apenas o aviso.
+  // O loader verifica a existência deste elemento. Ele mantém o ícone disponível durante a pausa.
   const host = document.createElement('div');
   host.id = ID;
   host.dataset.modo = 'pausa';
@@ -63,12 +63,36 @@
   const barra = document.createElement('div');
   barra.style.cssText = 'position:absolute;bottom:0;left:0;right:0;height:3px;background:#e59a27;transform-origin:left';
   caixa.append(selo, mensagem, fechar, barra);
-  raiz.append(caixa);
+  const abrir = document.createElement('button');
+  abrir.type = 'button';
+  abrir.title = 'Divergências comerciais';
+  abrir.setAttribute('aria-label', 'Divergências comerciais');
+  abrir.setAttribute('aria-expanded', 'false');
+  abrir.setAttribute('aria-controls', 'aviso-comercial');
+  abrir.style.cssText = [
+    'position:relative', 'display:grid', 'place-items:center', 'margin-left:auto',
+    'width:38px', 'height:38px', 'border-radius:50%', 'padding:0', 'cursor:pointer',
+    'background:white', 'color:#a45508', 'border:1px solid #e2e8f0',
+    'box-shadow:0 3px 12px #0f172a22', 'pointer-events:auto', 'outline-offset:3px'
+  ].join(';');
+  const marca = document.createElement('img');
+  marca.alt = '';
+  marca.style.cssText = 'width:28px;height:28px;object-fit:contain;border-radius:50%';
+  marca.referrerPolicy = 'no-referrer';
+  const mini = document.createElement('span');
+  mini.style.cssText = 'display:grid;place-items:center;position:absolute;right:-3px;bottom:-2px;background:#ffdf91;border:2px solid white;border-radius:50%;width:14px;height:14px';
+  mini.append(icone('M8 6v12 M16 6v12', 12, 4));
+  abrir.append(icone('M8 6v12 M16 6v12', 21, 4));
+  marca.addEventListener('load', () => abrir.replaceChildren(marca, mini), { once:true });
+  marca.src = 'https://unix-page.github.io/comercial/comercial.png';
+  caixa.id = 'aviso-comercial';
+  caixa.style.marginTop = '10px';
+  raiz.append(abrir);
   (document.body || document.documentElement).append(host);
-  mensagem.append(titulo, TEXTO);
+
 
   // Compatibilidade com a checagem de montagem do loader. A grade fica em pausa.
-  window.__COMERCIAL_APP_VERSION__ = 'pausa-1.0.0';
+  window.__COMERCIAL_APP_VERSION__ = 'pausa-1.1.0';
   window.__COMERCIAL_APP_PAUSED__ = true;
   window.__COMERCIAL_APP_RUNNING__ = true;
   if (location.pathname.includes('/lista') && !window.__COMERCIAL_SIGMA_BRIDGE__) {
@@ -76,29 +100,41 @@
   }
 
   const reduzir = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  if (!reduzir) {
-    caixa.animate([{opacity:0, transform:'translateX(22px)'}, {opacity:1, transform:'none'}],
-      {duration:250, easing:'ease-out'});
-  } else {
-    barra.hidden = true;
-  }
-
-  let restante = DURACAO_MS;
-  let inicio = 0;
+  barra.hidden = reduzir;
+  let restante, inicio, progresso;
   let timer = null;
   let sobre = false;
-  let encerrado = false;
-  let progresso;
-  function encerrar() {
-    encerrado = true;
-    clearTimeout(timer);
-    document.removeEventListener('visibilitychange', atualizar);
-    progresso?.cancel();
-    caixa.remove();
-    host.style.display = 'none'; // Mantém apenas o identificador do loader.
+
+  function exibir() {
+    if (caixa.isConnected) return;
+    restante = DURACAO_MS;
+    sobre = false;
+    abrir.setAttribute('aria-expanded', 'true');
+    raiz.append(caixa);
+    mensagem.replaceChildren(titulo, TEXTO);
+    if (!reduzir) {
+      caixa.animate([{opacity:0, transform:'translateX(22px)'}, {opacity:1, transform:'none'}],
+        {duration:250, easing:'ease-out'});
+    }
+    document.addEventListener('visibilitychange', atualizar);
+    atualizar();
   }
+
+  function encerrar() {
+    if (!caixa.isConnected) return;
+    const devolverFoco = raiz.activeElement === fechar;
+    document.removeEventListener('visibilitychange', atualizar);
+    caixa.remove();
+    abrir.setAttribute('aria-expanded', 'false');
+    clearTimeout(timer);
+    timer = null;
+    progresso?.cancel();
+    progresso = null;
+    if (devolverFoco) abrir.focus({preventScroll:true});
+  }
+
   function atualizar() {
-    if (encerrado) return;
+    if (!caixa.isConnected) return;
     const pausar = document.hidden || sobre || raiz.activeElement === fechar;
     if (pausar && timer !== null) {
       clearTimeout(timer);
@@ -120,6 +156,11 @@
   fechar.addEventListener('blur', atualizar);
   caixa.addEventListener('mouseenter', () => { sobre = true; atualizar(); });
   caixa.addEventListener('mouseleave', () => { sobre = false; atualizar(); });
-  document.addEventListener('visibilitychange', atualizar);
-  atualizar();
+  abrir.addEventListener('click', exibir);
+  raiz.addEventListener('keydown', (evento) => {
+    if (evento.key === 'Escape' && caixa.isConnected) {
+      evento.stopPropagation();
+      encerrar();
+    }
+  });
 })();
