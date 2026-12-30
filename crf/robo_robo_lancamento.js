@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Robô Lançador de Notas — Bluesoft
 // @namespace    https://erp.bluesoft.com.br/
-// @version      0.5.49
+// @version      0.5.50
 // @description  CRF 0.5.49 — confirmação de gravação das verificadas, motivo por NF e histórico de novas tentativas.
 // @author       Elias + ChatGPT
 // @match        https://erp.bluesoft.com.br/*
