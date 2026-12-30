@@ -89,7 +89,7 @@
   const CHAVE_SEFAZ_CRF = 'cln:sefaz-independente:resultados:v1';
   const TTL_SETORES_CRF = 3600000;
   const TTL_SEFAZ_CRF = 365 * 24 * 3600000;
-  const IGNORADOS_PADRAO_CRF = ['REGINALDO S MARTINS'];
+  const IGNORADOS_PADRAO_CRF = [''];
   const CHAVE_RELATORIO_DIVERGENCIAS_LEGADO = 'bs.roboLancadorNotas.divergencias.v1';
   const CHAVE_RELATORIO_DIVERGENCIAS = 'bs.roboLancadorNotas.divergencias.v2';
   const TIPOS_DIVERGENCIA = Object.freeze({
